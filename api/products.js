@@ -518,14 +518,41 @@ async function generateProductDescriptions(items) {
   return map;
 }
 
-async function generateProductDescription({ name, hint, imageUrl }) {
+// A picture for the AI from whatever the admin has: a picture pasted in the browser (imageData, base64), a link (imageLink: direct image
+// or product page) or a picture already stored in our Cloudinary (imageUrl). Returns null when there is none or it can't be read.
+function sniffImageMime(buf) {
+  if (buf[0] === 0x89 && buf[1] === 0x50) return 'image/png';
+  if (buf[0] === 0x47 && buf[1] === 0x49) return 'image/gif';
+  if (buf.slice(0, 4).toString() === 'RIFF' && buf.slice(8, 12).toString() === 'WEBP') return 'image/webp';
+  return 'image/jpeg';
+}
+async function imagePartFromAny({ imageUrl, imageLink, imageData }) {
+  if (imageData) {
+    const buf = Buffer.from(String(imageData).replace(/^data:[^,]+,/, ''), 'base64');
+    if (buf.length < 500 || buf.length > 6 * 1024 * 1024) throw new Error('Picture size looks wrong');
+    return { inline_data: { mime_type: sniffImageMime(buf), data: buf.toString('base64') } };
+  }
+  if (imageLink) {
+    const buf = await loadImageFromLink(String(imageLink));
+    if (buf.length > 8 * 1024 * 1024) throw new Error('Picture is too large');
+    return { inline_data: { mime_type: sniffImageMime(buf), data: buf.toString('base64') } };
+  }
+  if (imageUrl) return loadCloudinaryImagePart(imageUrl);
+  return null;
+}
+
+async function generateProductDescription({ name, hint, imageUrl, imageLink, imageData }) {
   const parts = [];
-  if (imageUrl) parts.push(await loadCloudinaryImagePart(imageUrl));
+  let usedPicture = false, pictureNote = '';
+  try {
+    const img = await imagePartFromAny({ imageUrl, imageLink, imageData });
+    if (img) { parts.push(img); usedPicture = true; }
+  } catch (e) { pictureNote = e.message || 'the picture could not be read'; }   // fall back to writing from the name only
   parts.push({ text:
     `You write product descriptions for an Indian toy & gadget shop's online catalogue.\n` +
     `Product name: "${name}"\n` +
     (hint ? `Note from the supplier invoice (may be rough or inaccurate): "${hint}"\n` : '') +
-    (imageUrl ? `Look closely at the attached product picture and describe THIS product.\n` : '') +
+    (usedPicture ? `Look closely at the attached product picture and describe THIS product.\n` : '') +
     `Write 2-3 short sentences (about 40-60 words) for shoppers: what the product is, how a child plays with it or what it does, and its visible features ` +
     `(colours, lights, remote control, number of pieces, etc.) only when they are visible in the picture or clearly implied by the name.\n` +
     `Rules: do NOT invent specifications such as battery type, size, material, age range, safety certificates or brand claims that are not visible. ` +
@@ -534,7 +561,7 @@ async function generateProductDescription({ name, hint, imageUrl }) {
   const out = await callGemini(parts);
   const d = typeof out?.description === 'string' ? out.description.trim() : '';
   if (!d) throw new Error('No description was returned');
-  return d;
+  return { description: d, usedPicture, pictureNote };
 }
 
 async function downloadImage(url) {
@@ -1635,11 +1662,11 @@ export default async function handler(req, res) {
 
     // ── Invoice Import (AI) — POST /api/products?invoiceDescription=true  { name, hint?, imageUrl? } ──
     if (req.method === 'POST' && req.query.invoiceDescription === 'true') {
-      const { name, hint, imageUrl } = req.body || {};
+      const { name, hint, imageUrl, imageLink, imageData } = req.body || {};
       if (!name) return res.status(400).json({ error: 'name is required' });
       try {
-        const description = await generateProductDescription({ name: String(name), hint: hint ? String(hint).slice(0, 300) : '', imageUrl: imageUrl ? String(imageUrl) : '' });
-        return res.status(200).json({ success: true, description });
+        const out = await generateProductDescription({ name: String(name).slice(0, 200), hint: hint ? String(hint).slice(0, 300) : '', imageUrl: imageUrl ? String(imageUrl) : '', imageLink: imageLink ? String(imageLink) : '', imageData: imageData ? String(imageData) : '' });
+        return res.status(200).json({ success: true, description: out.description, usedPicture: out.usedPicture, pictureNote: out.pictureNote });
       } catch (error) {
         console.error('Invoice description error:', error);
         return res.status(500).json({ error: error.message || 'Could not write a description' });
