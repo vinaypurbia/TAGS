@@ -306,8 +306,26 @@ const sizeLabel = (w: number, h: number) => (w && h ? `${w}×${h}` : 'size unkno
 
 // FREE mode — no search service needed. Opens Google/Bing Images (large pictures only); you copy the picture you
 // like and paste it here (Ctrl+V), then one click puts it on the product in high quality.
-function FreePicturePanel({ product, onApplied }: { product: Product; onApplied: (p: Product, w: number, h: number) => void }) {
+// Shrinks a pasted picture to a small JPEG (base64) so the AI can look at it before it is saved
+const fileToSmallJpegBase64 = (file: File, max = 1024): Promise<string> => new Promise((resolve, reject) => {
+  const url = URL.createObjectURL(file); const img = new Image();
+  img.onload = () => {
+    const sc = Math.min(1, max / Math.max(img.width, img.height));
+    const c = document.createElement('canvas'); c.width = Math.round(img.width * sc); c.height = Math.round(img.height * sc);
+    const ctx = c.getContext('2d')!; ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height); ctx.drawImage(img, 0, 0, c.width, c.height);
+    URL.revokeObjectURL(url); resolve(c.toDataURL('image/jpeg', 0.85).split(',')[1]);
+  };
+  img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('Could not read that picture')); };
+  img.src = url;
+});
+
+function FreePicturePanel({ product, onApplied, onTextSaved }: { product: Product; onApplied: (p: Product, w: number, h: number) => void; onTextSaved?: (p: Product) => void }) {
   const [query, setQuery] = useState(product.name);
+  const [name, setName] = useState(product.name);
+  const [desc, setDesc] = useState(product.description || '');
+  const [aiBusy, setAiBusy] = useState(false);
+  const [textMsg, setTextMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [savedText, setSavedText] = useState({ name: product.name, desc: product.description || '' });
   const [link, setLink] = useState('');
   const [file, setFile] = useState<File | null>(null);
   const [preview, setPreview] = useState('');
@@ -335,13 +353,52 @@ function FreePicturePanel({ product, onApplied }: { product: Product; onApplied:
     else if (text) setError('That is not a picture or a link. Right-click the big picture and choose "Copy image" or "Copy image address".');
   };
 
+  const textDirty = name.trim() !== savedText.name || desc.trim() !== savedText.desc;
+
+  // Saves the new name and/or description (only what changed). A new name also updates the product's old purchase orders (server does that).
+  const saveTextRaw = async (): Promise<Product> => {
+    const body: any = { id: product._id };
+    if (name.trim() !== savedText.name) { if (!name.trim()) throw new Error('The name cannot be empty'); body.name = name.trim(); }
+    if (desc.trim() !== savedText.desc) body.description = desc.trim();
+    const res = await fetch('/api/products', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    if (!res.ok) { const d = await res.json().catch(() => ({})); throw new Error(d.error || `Could not save the name/description (${res.status})`); }
+    setSavedText({ name: name.trim(), desc: desc.trim() });
+    return { ...product, name: name.trim(), description: desc.trim() };
+  };
+  const saveTextOnly = async () => {
+    setBusy(true); setTextMsg(null);
+    try { const p = await saveTextRaw(); onTextSaved?.(p); setTextMsg({ ok: true, text: 'Name and description saved.' }); }
+    catch (e: any) { setTextMsg({ ok: false, text: e.message || 'Could not save' }); }
+    finally { setBusy(false); }
+  };
+
+  // AI writes the description from the NEW name and the picture: the one you just pasted, otherwise the product's current picture
+  const writeDescription = async () => {
+    if (!name.trim()) return;
+    setAiBusy(true); setTextMsg(null);
+    try {
+      const body: any = { name: name.trim() };
+      if (file) body.imageData = await fileToSmallJpegBase64(file);
+      else if (/^https?:\/\//i.test(link.trim())) { if (/cloudinary\.com/i.test(link)) body.imageUrl = link.trim(); else body.imageLink = link.trim(); }
+      else if (getImg(product)) body.imageUrl = getImg(product);
+      const res = await fetch('/api/products?invoiceDescription=true', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok || !d.description) throw new Error(d.error || 'The AI could not write a description');
+      setDesc(d.description);
+      setTextMsg({ ok: true, text: d.usedPicture ? 'Written from the new name and the picture. Edit it if you like, then save.' : `Written from the name only${d.pictureNote ? ` (${d.pictureNote})` : body.imageData || body.imageLink || body.imageUrl ? '' : ' — there is no picture yet; paste one first for a better description'}.` });
+    } catch (e: any) { setTextMsg({ ok: false, text: e.message || 'The AI could not write a description' }); }
+    finally { setAiBusy(false); }
+  };
+
   const use = async () => {
     if (!file && !link) return;
     setBusy(true); setError('');
     try {
+      let base = product;
+      if (textDirty) base = await saveTextRaw();          // name/description first, so the picture is saved under the new name
       let updated: Product, w = size?.w || 0, h = size?.h || 0;
-      if (file) updated = await applyPastedFile(product, file, keepOld);
-      else { const out = await applyHdImage(product, link.trim(), keepOld); updated = out.product; w = out.width || w; h = out.height || h; }
+      if (file) updated = await applyPastedFile(base, file, keepOld);
+      else { const out = await applyHdImage(base, link.trim(), keepOld); updated = out.product; w = out.width || w; h = out.height || h; }
       setOk(`Picture replaced${w ? ` — ${sizeLabel(w, h)}` : ''}`);
       onApplied(updated, w, h);
     } catch (e: any) { setError(e.message || 'Could not use that picture'); }
@@ -385,6 +442,26 @@ function FreePicturePanel({ product, onApplied }: { product: Product; onApplied:
         onBlur={() => { if (link && !file) measureImage(link).then(setSize); }}
         placeholder="…or paste a picture link here" className="w-full border-2 border-gray-200 rounded-xl px-3 py-2 text-xs focus:border-[#FA5600] outline-none" />
 
+      <div className="border-2 border-gray-100 rounded-xl p-3 space-y-2 bg-white">
+        <p className="text-[10px] font-black uppercase tracking-widest text-gray-500">Name &amp; description <span className="normal-case font-bold text-gray-400">(optional — saved together with the picture)</span></p>
+        <input value={name} onChange={e => { setName(e.target.value); setTextMsg(null); }} placeholder="Product name"
+          className="w-full border-2 border-gray-200 rounded-xl px-3 py-2 text-sm font-bold focus:border-[#FA5600] outline-none" />
+        <textarea value={desc} onChange={e => { setDesc(e.target.value); setTextMsg(null); }} rows={4} placeholder="Description (the AI can write it from the name and the picture)"
+          className="w-full border-2 border-gray-200 rounded-xl px-3 py-2 text-xs focus:border-[#FA5600] outline-none resize-y" />
+        <div className="flex gap-2 flex-wrap">
+          <button type="button" onClick={writeDescription} disabled={aiBusy || busy || !name.trim()}
+            className="px-3 py-2 bg-gray-900 text-white text-[11px] font-black uppercase tracking-widest rounded-lg hover:bg-gray-700 disabled:opacity-50 flex items-center gap-1.5">
+            {aiBusy ? <><Loader2 className="w-3.5 h-3.5 animate-spin" /> Writing…</> : <><Wand2 className="w-3.5 h-3.5" /> Write description with AI</>}
+          </button>
+          <button type="button" onClick={saveTextOnly} disabled={busy || aiBusy || !textDirty}
+            className="px-3 py-2 border-2 border-gray-200 text-gray-600 text-[11px] font-black uppercase tracking-widest rounded-lg hover:border-[#FA5600] hover:text-[#FA5600] disabled:opacity-40">
+            Save name &amp; description only
+          </button>
+        </div>
+        {textMsg && <p className={`text-[11px] font-bold ${textMsg.ok ? 'text-green-700' : 'text-red-600'}`}>{textMsg.text}</p>}
+        {file && <p className="text-[10px] text-gray-400">The AI will look at the picture you pasted above.</p>}
+      </div>
+
       <label className="flex items-center gap-2 text-[11px] text-gray-500 cursor-pointer">
         <input type="checkbox" checked={keepOld} onChange={e => setKeepOld(e.target.checked)} className="accent-[#FA5600]" />
         Keep the old picture as an extra image
@@ -394,7 +471,7 @@ function FreePicturePanel({ product, onApplied }: { product: Product; onApplied:
       {ok && <div className="bg-green-50 border border-green-200 text-green-700 rounded-xl p-2.5 text-xs font-black">✓ {ok}</div>}
       <button onClick={use} disabled={busy || !!ok || (!file && !link.trim())}
         className="w-full py-2.5 bg-[#FA5600] text-white font-black uppercase tracking-widest text-xs rounded-xl hover:bg-[#E04A00] disabled:opacity-50 flex items-center justify-center gap-2">
-        {busy ? <><Loader2 className="w-4 h-4 animate-spin" /> Saving…</> : 'Use this picture'}
+        {busy ? <><Loader2 className="w-4 h-4 animate-spin" /> Saving…</> : textDirty ? 'Use this picture + save name & description' : 'Use this picture'}
       </button>
       <p className="text-[10px] text-gray-400">Most pictures on the web belong to someone else — check you may use a picture before publishing it.</p>
     </div>
@@ -458,7 +535,7 @@ function HdImageModal({ product, onClose, onApplied }: { product: Product; onClo
 
         {tab === 'free' ? (
           <div className="p-4 overflow-y-auto flex-1">
-            <FreePicturePanel product={product} onApplied={(p, w, h) => { setDone({ w, h }); onApplied(p); setTimeout(onClose, 1400); }} />
+            <FreePicturePanel product={product} onApplied={(p, w, h) => { setDone({ w, h }); onApplied(p); setTimeout(onClose, 1400); }} onTextSaved={onApplied} />
           </div>
         ) : (<>
         <div className="p-4 border-b border-gray-100 space-y-2">
@@ -733,6 +810,7 @@ function BulkHdImageModal({ products, onClose, onApplied }: { products: Product[
                 <p className="text-sm font-black text-gray-900">{queue[qIdx].name}</p>
               </div>
               <FreePicturePanel key={queue[qIdx]._id} product={queue[qIdx]}
+                onTextSaved={(p) => { onApplied([p]); setQueue(q => q.map(x => x._id === p._id ? { ...x, name: p.name, description: p.description } : x)); }}
                 onApplied={(p) => { onApplied([p]); setSaveInfo(s => ({ ...s, ok: s.ok + 1 })); setTimeout(() => (qIdx + 1 >= queue.length ? setPhase('done') : setQIdx(i => i + 1)), 900); }} />
             </div>
           )}
