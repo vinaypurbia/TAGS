@@ -184,6 +184,202 @@ async function sendOrderEmail(toEmail, customerName, eventType, orderData) {
   }
 }
 
+// ═══════════════════════════════════════════════════════════════════════════════════════════
+// VISITOR TRACKING (module=track) — who visits the shop and what they browse, plus the admin reports.
+// Lives in this file because the hosting plan limits how many files can sit in /api.
+//   POST /api/customers?module=track                       browser tracker (no login; stores no IP address)
+//   GET  /api/customers?module=track&report=summary|products|searches|visitors|visitor&days=30   (admin/manager only)
+// ═══════════════════════════════════════════════════════════════════════════════════════════
+let trackIndexed = false;
+async function ensureTrackIndexes(db) {
+  if (trackIndexed) return;
+  trackIndexed = true;
+  try {
+    await db.collection('visitEvents').createIndex({ at: 1 }, { expireAfterSeconds: 180 * 24 * 3600 });   // raw events are kept 180 days
+    await db.collection('visitEvents').createIndex({ vid: 1, at: -1 });
+    await db.collection('visitEvents').createIndex({ productId: 1, at: -1 });
+    await db.collection('visitors').createIndex({ vid: 1 }, { unique: true });
+    await db.collection('visitors').createIndex({ lastSeen: -1 });
+  } catch (e) { console.error('track index error', e.message); }
+}
+
+const TRACK_TYPES = new Set(['pageview', 'product_view', 'search', 'add_to_list', 'whatsapp_click', 'identify']);
+const TRACK_BOT = /bot|crawl|spider|slurp|headless|lighthouse|pingdom|uptime|monitor|curl\/|wget|python-requests|go-http|axios|node-fetch|preview/i;
+const trackCut = (v, n) => String(v ?? '').slice(0, n);
+
+function trackParseUA(ua) {
+  const device = /iPad|Tablet/i.test(ua) ? 'tablet' : /Mobi|Android|iPhone/i.test(ua) ? 'mobile' : 'desktop';
+  const browser = /FBAN|FBAV/i.test(ua) ? 'Facebook app' : /Instagram/i.test(ua) ? 'Instagram app' : /SamsungBrowser/i.test(ua) ? 'Samsung'
+    : /Edg\//i.test(ua) ? 'Edge' : /OPR\/|Opera/i.test(ua) ? 'Opera' : /Firefox/i.test(ua) ? 'Firefox' : /Chrome/i.test(ua) ? 'Chrome' : /Safari/i.test(ua) ? 'Safari' : 'Other';
+  return { device, browser };
+}
+function trackClassifySource(ref, utm, host) {
+  if (utm) return trackCut(utm, 30).toLowerCase();
+  if (!ref) return 'direct';
+  let h = '';
+  try { h = new URL(ref).hostname.toLowerCase(); } catch { return 'direct'; }
+  if (host && h.endsWith(String(host).split(':')[0])) return 'direct';
+  if (/google\./.test(h)) return 'google'; if (/bing\./.test(h)) return 'bing';
+  if (/facebook\.|fb\.com|fb\.me/.test(h)) return 'facebook'; if (/instagram\./.test(h)) return 'instagram';
+  if (/whatsapp\.|wa\.me/.test(h)) return 'whatsapp'; if (/youtube\.|youtu\.be/.test(h)) return 'youtube';
+  if (/t\.co$|twitter\.|x\.com/.test(h)) return 'twitter';
+  return h.replace(/^www\./, '').slice(0, 40);
+}
+
+// Reports are for staff only: the staff token is checked by your existing business auth, and must belong to an admin or manager.
+async function trackRequireAdmin(req) {
+  const auth = String(req.headers.authorization || '');
+  if (!auth.startsWith('Bearer ')) return { ok: false, status: 401, error: 'Please log in to the admin panel again.' };
+  try {
+    const host = req.headers['x-forwarded-host'] || req.headers.host;
+    const r = await fetch(`https://${host}/api/business?module=auth&action=verify`, { headers: { Authorization: auth }, signal: AbortSignal.timeout(7000) });
+    const d = await r.json().catch(() => ({}));
+    if (!d.valid) return { ok: false, status: 401, error: 'Your admin session is not valid. Please log in again.' };
+    const payload = jwt.decode(auth.slice(7)) || {};
+    const role = payload.role || payload.user?.role || d.user?.role || d.role;
+    if (role !== 'admin' && role !== 'manager') return { ok: false, status: 403, error: 'Only an admin or manager can open visitor reports.', payloadKeys: Object.keys(payload) };
+    return { ok: true };
+  } catch (e) { return { ok: false, status: 500, error: 'Could not check your admin session.' }; }
+}
+
+
+async function handleTrack(req, res, db) {
+  res.setHeader('Cache-Control', 'no-store');
+  await ensureTrackIndexes(db);
+  try {
+    // ───────────── ingest ─────────────
+    if (req.method === 'POST') {
+      const ua = String(req.headers['user-agent'] || '');
+      if (TRACK_BOT.test(ua)) return res.status(204).end();
+      let b = req.body;
+      if (typeof b === 'string') { try { b = JSON.parse(b); } catch { return res.status(204).end(); } }
+      const raw = Array.isArray(b?.events) ? b.events : (b ? [b] : []);
+      const now = new Date();
+      const { device, browser } = trackParseUA(ua);
+      const dec = v => { try { return decodeURIComponent(String(v || '')); } catch { return ''; } };
+      const city = trackCut(dec(req.headers['x-vercel-ip-city']), 60), region = trackCut(req.headers['x-vercel-ip-country-region'], 10), country = trackCut(req.headers['x-vercel-ip-country'], 4);
+      const host = req.headers['x-forwarded-host'] || req.headers.host;
+
+      const docs = []; let vid = '', newSession = false, source = '', token = '';
+      for (const e of raw.slice(0, 20)) {
+        if (!e || !/^[A-Za-z0-9_-]{8,40}$/.test(String(e.vid || '')) || !TRACK_TYPES.has(e.type)) continue;
+        vid = e.vid; if (e.token) token = String(e.token).slice(0, 2000);
+        if (e.type === 'identify') continue;
+        const ns = e.newSession === true;
+        if (ns) { newSession = true; source = trackClassifySource(String(e.ref || ''), String(e.utm || ''), host); }
+        docs.push({
+          vid, sid: trackCut(e.sid, 40), type: e.type, path: trackCut(e.path, 200),
+          productId: trackCut(e.productId, 40), productName: trackCut(e.productName, 150), category: trackCut(e.category, 60),
+          query: trackCut(e.query, 100).toLowerCase().trim(), results: Number.isFinite(e.results) ? e.results : null,
+          newSession: ns, source: ns ? source : '', city, region, country, device, browser, at: now,
+        });
+      }
+      if (!vid) return res.status(204).end();
+      if (docs.length) await db.collection('visitEvents').insertMany(docs, { ordered: false });
+
+      const inc = { events: docs.length, productViews: docs.filter(d => d.type === 'product_view').length, searches: docs.filter(d => d.type === 'search').length, addsToList: docs.filter(d => d.type === 'add_to_list').length };
+      if (newSession) inc.sessions = 1;
+      const set = { lastSeen: now, city, region, device, browser };
+      const update = { $setOnInsert: { vid, firstSeen: now, firstSource: source || 'direct' }, $set: set, $inc: inc };
+      if (newSession) update.$set.lastSource = source;
+
+      // Link this browser to a registered customer when a valid customer login token is sent
+      if (token) {
+        try {
+          const p = jwt.verify(token, JWT_SECRET);
+          if (p?.customerId && ObjectId.isValid(String(p.customerId))) {
+            const c = await db.collection('customers').findOne({ _id: new ObjectId(String(p.customerId)) }, { projection: { name: 1, phone: 1 } });
+            if (c) update.$set.customer = { id: String(c._id), name: c.name || '', phone: c.phone || '', linkedAt: now };
+          }
+        } catch { /* not a customer token — ignore (staff tokens are never linked) */ }
+      }
+      await db.collection('visitors').updateOne({ vid }, update, { upsert: true });
+      return res.status(204).end();
+    }
+
+    // ───────────── reports (admin only) ─────────────
+    if (req.method === 'GET') {
+      const auth = await trackRequireAdmin(req);
+      if (!auth.ok) return res.status(auth.status).json({ error: auth.error, payloadKeys: auth.payloadKeys });
+      const events = db.collection('visitEvents'), visitors = db.collection('visitors');
+      const days = Math.min(180, Math.max(1, parseInt(String(req.query.days || '30'), 10) || 30));
+      const since = new Date(Date.now() - days * 86400000);
+      const report = String(req.query.report || 'summary');
+
+      if (report === 'summary') {
+        const m = { at: { $gte: since } };
+        const sess = { at: { $gte: since }, newSession: true };
+        const [perDay, uniq, sessions, views, newVis, known, sources, devices, cities, browsers] = await Promise.all([
+          events.aggregate([{ $match: m }, { $group: { _id: { d: { $dateToString: { format: '%Y-%m-%d', date: '$at', timezone: 'Asia/Kolkata' } }, v: '$vid' } } }, { $group: { _id: '$_id.d', visitors: { $sum: 1 } } }, { $sort: { _id: 1 } }]).toArray(),
+          events.aggregate([{ $match: m }, { $group: { _id: '$vid' } }, { $count: 'n' }]).toArray(),
+          events.countDocuments(sess),
+          events.countDocuments({ ...m, type: 'product_view' }),
+          visitors.countDocuments({ firstSeen: { $gte: since } }),
+          visitors.countDocuments({ lastSeen: { $gte: since }, 'customer.id': { $exists: true } }),
+          events.aggregate([{ $match: sess }, { $group: { _id: '$source', n: { $sum: 1 } } }, { $sort: { n: -1 } }, { $limit: 8 }]).toArray(),
+          events.aggregate([{ $match: sess }, { $group: { _id: '$device', n: { $sum: 1 } } }, { $sort: { n: -1 } }]).toArray(),
+          events.aggregate([{ $match: { ...sess, city: { $ne: '' } } }, { $group: { _id: '$city', n: { $sum: 1 } } }, { $sort: { n: -1 } }, { $limit: 8 }]).toArray(),
+          events.aggregate([{ $match: sess }, { $group: { _id: '$browser', n: { $sum: 1 } } }, { $sort: { n: -1 } }, { $limit: 6 }]).toArray(),
+        ]);
+        const visitorsN = uniq[0]?.n || 0;
+        return res.status(200).json({ days, visitors: visitorsN, newVisitors: newVis, returningVisitors: Math.max(0, visitorsN - newVis), sessions, productViews: views, knownCustomers: known,
+          perDay: perDay.map(x => ({ day: x._id, visitors: x.visitors })),
+          sources: sources.map(x => ({ name: x._id || 'direct', n: x.n })), devices: devices.map(x => ({ name: x._id, n: x.n })),
+          cities: cities.map(x => ({ name: x._id, n: x.n })), browsers: browsers.map(x => ({ name: x._id, n: x.n })) });
+      }
+
+      if (report === 'products') {
+        const rows = await events.aggregate([
+          { $match: { at: { $gte: since }, type: { $in: ['product_view', 'add_to_list'] }, productId: { $ne: '' } } },
+          { $group: { _id: '$productId', name: { $last: '$productName' }, category: { $last: '$category' },
+              views: { $sum: { $cond: [{ $eq: ['$type', 'product_view'] }, 1, 0] } }, adds: { $sum: { $cond: [{ $eq: ['$type', 'add_to_list'] }, 1, 0] } }, v: { $addToSet: '$vid' } } },
+          { $project: { name: 1, category: 1, views: 1, adds: 1, visitors: { $size: '$v' } } },
+          { $sort: { views: -1 } }, { $limit: 60 },
+        ]).toArray();
+        const repeat = await events.aggregate([
+          { $match: { at: { $gte: since }, type: 'product_view', productId: { $ne: '' } } },
+          { $group: { _id: { v: '$vid', p: '$productId' }, n: { $sum: 1 }, name: { $last: '$productName' }, last: { $max: '$at' } } },
+          { $match: { n: { $gte: 3 } } }, { $sort: { n: -1, last: -1 } }, { $limit: 30 },
+        ]).toArray();
+        const vmap = new Map((await visitors.find({ vid: { $in: repeat.map(r => r._id.v) } }).project({ vid: 1, customer: 1, city: 1, device: 1 }).toArray()).map(v => [v.vid, v]));
+        return res.status(200).json({ days,
+          products: rows.map(r => ({ productId: r._id, name: r.name, category: r.category, views: r.views, adds: r.adds, visitors: r.visitors })),
+          repeatViewers: repeat.map(r => { const v = vmap.get(r._id.v) || {}; return { vid: r._id.v, productId: r._id.p, name: r.name, count: r.n, last: r.last, customerName: v.customer?.name || '', customerPhone: v.customer?.phone || '', city: v.city || '', device: v.device || '' }; }) });
+      }
+
+      if (report === 'searches') {
+        const rows = await events.aggregate([
+          { $match: { at: { $gte: since }, type: 'search', query: { $ne: '' } } },
+          { $group: { _id: '$query', n: { $sum: 1 }, visitors: { $addToSet: '$vid' }, minResults: { $min: '$results' }, lastResults: { $last: '$results' }, last: { $max: '$at' } } },
+          { $project: { n: 1, visitors: { $size: '$visitors' }, minResults: 1, lastResults: 1, last: 1 } }, { $sort: { n: -1 } }, { $limit: 80 },
+        ]).toArray();
+        return res.status(200).json({ days, searches: rows.map(r => ({ query: r._id, n: r.n, visitors: r.visitors, results: r.lastResults, nothingFound: r.lastResults === 0, last: r.last })) });
+      }
+
+      if (report === 'visitors') {
+        const filter = { lastSeen: { $gte: since } };
+        if (String(req.query.known || '') === '1') filter['customer.id'] = { $exists: true };
+        const list = await visitors.find(filter).sort({ lastSeen: -1 }).limit(120).toArray();
+        return res.status(200).json({ days, visitors: list.map(v => ({ vid: v.vid, firstSeen: v.firstSeen, lastSeen: v.lastSeen, sessions: v.sessions || 0, events: v.events || 0, productViews: v.productViews || 0, searches: v.searches || 0, addsToList: v.addsToList || 0,
+          city: v.city || '', device: v.device || '', browser: v.browser || '', source: v.firstSource || '', customer: v.customer || null })) });
+      }
+
+      if (report === 'visitor') {
+        const vid = String(req.query.vid || '');
+        if (!/^[A-Za-z0-9_-]{8,40}$/.test(vid)) return res.status(400).json({ error: 'vid is required' });
+        const [v, ev] = await Promise.all([visitors.findOne({ vid }), events.find({ vid }).sort({ at: -1 }).limit(200).toArray()]);
+        return res.status(200).json({ visitor: v ? { vid, customer: v.customer || null, city: v.city, device: v.device, browser: v.browser, firstSeen: v.firstSeen, lastSeen: v.lastSeen } : null,
+          events: ev.map(e => ({ type: e.type, path: e.path, productId: e.productId, productName: e.productName, query: e.query, results: e.results, source: e.source, at: e.at })) });
+      }
+      return res.status(400).json({ error: 'Unknown report' });
+    }
+    return res.status(405).json({ error: 'Method not allowed' });
+  } catch (error) {
+    console.error('track error:', error);
+    return res.status(500).json({ error: 'Tracking error' });
+  }
+}
+
 export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
@@ -317,6 +513,9 @@ export default async function handler(req, res) {
 
       return res.status(400).json({ error: 'Invalid auth action' });
     }
+
+    // ── VISITOR TRACKING ────────────────────────────────────────────────────────────
+    if (module === 'track') return handleTrack(req, res, db);
 
     if (module === 'orders') {
       const ordersCol = db.collection('orders');
