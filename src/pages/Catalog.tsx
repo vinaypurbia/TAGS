@@ -3,6 +3,7 @@ import { useSearchParams, Link } from 'react-router-dom';
 import { useCart } from '../context/CartContext';
 import { ChevronRight, Check, SlidersHorizontal, X, ChevronDown, ChevronUp } from 'lucide-react';
 import { cn } from '../lib/utils';
+import { track } from '../lib/track';
 
 const PAGE_SIZE = 20;
 
@@ -130,6 +131,15 @@ export function Catalog() {
       .catch(() => setError('Failed to load products. Please refresh.'))
       .finally(() => setLoading(false));
   }, [categoryFilter, searchQuery, filters.subcategory, filters.ageGroup, buildUrl]);
+
+  // Visitor tracking: what people search for, and how many results they got (once per search word)
+  const lastTrackedSearch = useRef('');
+  useEffect(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (q.length < 2 || loading || q === lastTrackedSearch.current) return;
+    const t = setTimeout(() => { lastTrackedSearch.current = q; track('search', { query: q, results: total }); }, 700);
+    return () => clearTimeout(t);
+  }, [searchQuery, loading, total]);
 
   // ── Load more (append next page) ─────────────────────────
   const loadMore = useCallback(() => {
@@ -267,6 +277,7 @@ export function Catalog() {
     const fs = product.stock?.frontendStatus || 'normal';
     if (fs === 'out_of_stock' || fs === 'hidden') return;
     addItem(product);
+    track('add_to_list', { productId: String(product._id || ''), productName: product.name, category: product.category });
     setAddedIds(prev => new Set(prev).add(product._id));
     setTimeout(() => {
       setAddedIds(prev => { const n = new Set(prev); n.delete(product._id); return n; });
