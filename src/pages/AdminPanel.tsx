@@ -28,7 +28,7 @@ const VISIBILITY_KEY = 'tagsAdminVisibility';
 
 type Section =
   | 'dashboard' | 'promo' | 'banner' | 'category-images' | 'perks'
-  | 'products' | 'categories' | 'inventory' | 'business' | 'settings' | 'import' | 'reviews' | 'broadcast' | 'backup' | 'cleanup' | 'video' | 'imageQuality';
+  | 'products' | 'categories' | 'inventory' | 'business' | 'settings' | 'import' | 'reviews' | 'broadcast' | 'backup' | 'cleanup' | 'video' | 'imageQuality' | 'visitors';
 
 interface BannerSlide { image: string; text: string; description: string; }
 interface Perk        { icon: string; text: string; }
@@ -52,6 +52,7 @@ const ALL_MODULES: { id: Section; label: string; icon: any; desc: string }[] = [
   { id: 'cleanup',         label: 'Cleanup',          icon: Trash2,          desc: 'Find and remove junk/orphaned data' },
   { id: 'video',           label: 'Video',            icon: Video,           desc: 'Free animated videos for product cards' },
   { id: 'imageQuality',    label: 'Image Quality',    icon: ZoomIn,          desc: 'Find low-resolution product photos' },
+  { id: 'visitors',        label: 'Visitors',         icon: Eye,             desc: 'Who visits your website and what they browse' },
 ];
 
 // ── Change Password Form (shared between login screen and Settings) ──────────
@@ -689,7 +690,7 @@ export function AdminPanel() {
               dashboard: 'Home', business: 'Biz', inventory: 'Stock',
               products: 'Items', categories: 'Cats', 'category-images': 'Imgs',
               banner: 'Banner', promo: 'Offer', perks: 'Perks',
-              import: 'Import', settings: 'Config', reviews: 'Revs',
+              import: 'Import', settings: 'Config', reviews: 'Revs', visitors: 'Visits',
             };
             return (
               <button key={item.id}
@@ -1408,6 +1409,7 @@ export function AdminPanel() {
           {activeSection === 'cleanup'    && <div className="max-w-2xl mx-auto"><CleanupSection /></div>}
           {activeSection === 'video'      && <div className="max-w-2xl mx-auto"><ProductVideoSection /></div>}
           {activeSection === 'imageQuality' && <div className="max-w-2xl mx-auto"><ImageQualitySection /></div>}
+          {activeSection === 'visitors' && <div className="max-w-4xl mx-auto"><VisitorsSection /></div>}
 
           {/* ── REVIEWS ── */}
           {activeSection === 'reviews' && <div className="max-w-4xl mx-auto"><ReviewsSection /></div>}
@@ -1672,6 +1674,190 @@ export function AdminPanel() {
         </div>
       )}
 
+    </div>
+  );
+}
+
+// ── Visitors report: who visits and what they browse (data from the module=track part of api/customers.js) ──────────────
+function VisitorsSection() {
+  const { token } = useAuth();
+  const [days, setDays] = useState(7);
+  const [tab, setTab] = useState<'overview' | 'products' | 'searches' | 'visitors'>('overview');
+  const [data, setData] = useState<any>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const [onlyKnown, setOnlyKnown] = useState(false);
+  const [openVid, setOpenVid] = useState<string | null>(null);
+  const [timeline, setTimeline] = useState<any>(null);
+  const [tlLoading, setTlLoading] = useState(false);
+
+  const call = async (qs: string) => {
+    const res = await fetch(`/api/customers?module=track&${qs}`, { headers: { Authorization: `Bearer ${token}` } });
+    const d = await res.json().catch(() => ({ error: 'Unexpected reply from the server' }));
+    if (!res.ok) throw new Error((d.error || `Error ${res.status}`) + (d.payloadKeys ? ` (your login token has these fields: ${d.payloadKeys.join(', ')})` : ''));
+    return d;
+  };
+  useEffect(() => {
+    let cancel = false; setLoading(true); setError(''); setData(null); setOpenVid(null);
+    call(`report=${tab === 'overview' ? 'summary' : tab}&days=${days}${tab === 'visitors' && onlyKnown ? '&known=1' : ''}`)
+      .then(d => { if (!cancel) setData(d); }).catch(e => { if (!cancel) setError(e.message); }).finally(() => { if (!cancel) setLoading(false); });
+    return () => { cancel = true; };
+  }, [tab, days, onlyKnown]);
+
+  const openTimeline = async (vid: string) => {
+    if (openVid === vid) { setOpenVid(null); return; }
+    setOpenVid(vid); setTimeline(null); setTlLoading(true);
+    try { setTimeline(await call(`report=visitor&vid=${encodeURIComponent(vid)}`)); } catch (e: any) { setTimeline({ error: e.message }); } finally { setTlLoading(false); }
+  };
+
+  const when = (d: any) => d ? new Date(d).toLocaleString('en-IN', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }) : '';
+  const label = (v: any) => v.customer?.name ? `${v.customer.name}${v.customer.phone ? ` · ${v.customer.phone}` : ''}` : `Visitor #${String(v.vid).slice(-4).toUpperCase()}`;
+  const describe = (e: any) => e.type === 'product_view' ? `Viewed ${e.productName || 'a product'}` : e.type === 'search' ? `Searched “${e.query}”${e.results != null ? ` (${e.results} result${e.results === 1 ? '' : 's'})` : ''}` : e.type === 'add_to_list' ? `Added ${e.productName || 'a product'} to the Order List` : e.type === 'whatsapp_click' ? 'Tapped WhatsApp' : `Opened ${e.path || '/'}${e.source ? ` (from ${e.source})` : ''}`;
+  const maxDay = Math.max(1, ...((data?.perDay || []).map((x: any) => x.visitors)));
+  const Bars = ({ title, rows }: { title: string; rows: { name: string; n: number }[] }) => {
+    const m = Math.max(1, ...rows.map(r => r.n));
+    return (
+      <div className="bg-white border-2 border-gray-100 rounded-2xl p-4">
+        <p className="text-[10px] font-black uppercase tracking-widest text-gray-500 mb-2">{title}</p>
+        {rows.length === 0 ? <p className="text-xs text-gray-400">No data yet</p> : rows.map(r => (
+          <div key={r.name} className="flex items-center gap-2 mb-1.5">
+            <span className="text-xs font-bold text-gray-700 w-24 truncate capitalize">{r.name || 'direct'}</span>
+            <div className="flex-1 bg-gray-100 rounded-full h-2"><div className="bg-[#FA5600] h-2 rounded-full" style={{ width: `${(r.n / m) * 100}%` }} /></div>
+            <span className="text-xs font-black text-gray-600 w-8 text-right">{r.n}</span>
+          </div>
+        ))}
+      </div>
+    );
+  };
+
+  return (
+    <div className="space-y-4">
+      <SectionHeader icon={Eye} title="Visitors" desc="Who visits your website and what they browse. Anonymous unless the person registered or logged in." />
+
+      <div className="flex flex-wrap items-center gap-2 justify-between">
+        <div className="flex gap-1.5 flex-wrap">
+          {([['overview', 'Overview'], ['products', 'Products'], ['searches', 'Searches'], ['visitors', 'Visitors']] as const).map(([k, l]) => (
+            <button key={k} onClick={() => setTab(k)} className={`px-4 py-2 rounded-xl text-xs font-black uppercase tracking-widest transition ${tab === k ? 'bg-[#FA5600] text-white' : 'bg-gray-100 text-gray-500 hover:bg-gray-200'}`}>{l}</button>
+          ))}
+        </div>
+        <select value={days} onChange={e => setDays(Number(e.target.value))} className="border-2 border-gray-200 rounded-xl px-3 py-2 text-xs font-bold bg-white focus:border-[#FA5600] outline-none">
+          <option value={1}>Today</option><option value={7}>Last 7 days</option><option value={30}>Last 30 days</option><option value={90}>Last 90 days</option>
+        </select>
+      </div>
+
+      {loading && <p className="text-sm text-gray-400 font-bold animate-pulse py-8 text-center">Loading…</p>}
+      {error && <p className="text-sm text-red-700 bg-red-50 border border-red-200 rounded-xl p-4 font-bold">{error}</p>}
+
+      {data && tab === 'overview' && (
+        <div className="space-y-4">
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+            {[['Visitors', data.visitors], ['New', data.newVisitors], ['Returning', data.returningVisitors], ['Product views', data.productViews], ['Known customers', data.knownCustomers]].map(([l, v]) => (
+              <div key={String(l)} className="bg-white border-2 border-gray-100 rounded-2xl p-4"><p className="text-[10px] font-black uppercase tracking-widest text-gray-400">{l}</p><p className="text-2xl font-black text-gray-900 mt-1">{v}</p></div>
+            ))}
+          </div>
+          <div className="bg-white border-2 border-gray-100 rounded-2xl p-4">
+            <p className="text-[10px] font-black uppercase tracking-widest text-gray-500 mb-3">Visitors per day</p>
+            {data.perDay.length === 0 ? <p className="text-xs text-gray-400">No visits recorded yet. Tracking starts once the updated site is live.</p> : (
+              <div className="flex items-end gap-1 h-32 overflow-x-auto">
+                {data.perDay.map((d: any) => (
+                  <div key={d.day} className="flex flex-col items-center justify-end shrink-0 w-7 h-full" title={`${d.day}: ${d.visitors} visitors`}>
+                    <span className="text-[9px] font-black text-gray-500">{d.visitors}</span>
+                    <div className="w-5 bg-[#FA5600] rounded-t" style={{ height: `${Math.max(4, (d.visitors / maxDay) * 90)}%` }} />
+                    <span className="text-[8px] text-gray-400 mt-0.5">{d.day.slice(8)}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+          <div className="grid sm:grid-cols-2 gap-3">
+            <Bars title="Where visitors come from" rows={data.sources} />
+            <Bars title="Devices" rows={data.devices} />
+            <Bars title="Top cities" rows={data.cities} />
+            <Bars title="Browsers" rows={data.browsers} />
+          </div>
+        </div>
+      )}
+
+      {data && tab === 'products' && (
+        <div className="space-y-4">
+          <div className="bg-white border-2 border-gray-100 rounded-2xl overflow-hidden">
+            <div className="grid grid-cols-12 gap-2 px-4 py-2 bg-gray-50 text-[10px] font-black uppercase tracking-widest text-gray-500">
+              <span className="col-span-6">Product</span><span className="col-span-2 text-right">Views</span><span className="col-span-2 text-right">Visitors</span><span className="col-span-2 text-right">Added</span>
+            </div>
+            {data.products.length === 0 && <p className="text-xs text-gray-400 p-4">No product views yet.</p>}
+            {data.products.map((p: any) => (
+              <div key={p.productId} className="grid grid-cols-12 gap-2 px-4 py-2 border-t border-gray-100 items-center">
+                <div className="col-span-6 min-w-0"><p className="text-xs font-black text-gray-800 truncate">{p.name}</p><p className="text-[10px] text-gray-400 truncate">{p.category}{p.views >= 5 && p.adds === 0 ? ' · ' : ''}{p.views >= 5 && p.adds === 0 && <span className="text-amber-600 font-black">viewed a lot, never added</span>}</p></div>
+                <span className="col-span-2 text-right text-sm font-black text-gray-800">{p.views}</span>
+                <span className="col-span-2 text-right text-xs font-bold text-gray-500">{p.visitors}</span>
+                <span className="col-span-2 text-right text-xs font-bold text-gray-500">{p.adds}</span>
+              </div>
+            ))}
+          </div>
+          <div className="bg-white border-2 border-gray-100 rounded-2xl p-4">
+            <p className="text-[10px] font-black uppercase tracking-widest text-gray-500 mb-1">Came back to the same product 3+ times</p>
+            <p className="text-[11px] text-gray-400 mb-2">Strong interest — a good moment to message them if they are a known customer.</p>
+            {data.repeatViewers.length === 0 && <p className="text-xs text-gray-400">None yet.</p>}
+            {data.repeatViewers.map((r: any, i: number) => (
+              <div key={i} className="flex items-center justify-between gap-2 py-1.5 border-t border-gray-100 text-xs">
+                <span className="min-w-0 truncate"><b>{r.customerName ? `${r.customerName}${r.customerPhone ? ` · ${r.customerPhone}` : ''}` : `Visitor #${String(r.vid).slice(-4).toUpperCase()}${r.city ? ` · ${r.city}` : ''}`}</b> viewed <b>{r.name}</b> {r.count} times</span>
+                <span className="shrink-0 flex items-center gap-2 text-gray-400">{when(r.last)}
+                  {r.customerPhone && <a href={`https://wa.me/${String(r.customerPhone).replace(/[^0-9]/g, '').replace(/^(\d{10})$/, '91$1')}?text=${encodeURIComponent(`Hi ${r.customerName || ''}! Still interested in ${r.name}? We can help you with it.`)}`} target="_blank" rel="noreferrer" className="text-green-600 font-black">WhatsApp</a>}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {data && tab === 'searches' && (
+        <div className="bg-white border-2 border-gray-100 rounded-2xl overflow-hidden">
+          <div className="grid grid-cols-12 gap-2 px-4 py-2 bg-gray-50 text-[10px] font-black uppercase tracking-widest text-gray-500">
+            <span className="col-span-6">What they searched for</span><span className="col-span-2 text-right">Times</span><span className="col-span-2 text-right">People</span><span className="col-span-2 text-right">Results</span>
+          </div>
+          {data.searches.length === 0 && <p className="text-xs text-gray-400 p-4">No searches yet.</p>}
+          {data.searches.map((s: any) => (
+            <div key={s.query} className="grid grid-cols-12 gap-2 px-4 py-2 border-t border-gray-100 items-center">
+              <span className="col-span-6 text-xs font-black text-gray-800 truncate">{s.query}</span>
+              <span className="col-span-2 text-right text-sm font-black text-gray-800">{s.n}</span>
+              <span className="col-span-2 text-right text-xs font-bold text-gray-500">{s.visitors}</span>
+              <span className={`col-span-2 text-right text-xs font-black ${s.nothingFound ? 'text-red-600' : 'text-gray-500'}`}>{s.nothingFound ? 'Nothing found' : s.results ?? '—'}</span>
+            </div>
+          ))}
+          <p className="text-[10px] text-gray-400 px-4 py-2 border-t border-gray-100">Searches that found nothing show what customers want but cannot find in your shop.</p>
+        </div>
+      )}
+
+      {data && tab === 'visitors' && (
+        <div className="space-y-3">
+          <label className="flex items-center gap-2 text-xs text-gray-600 font-bold cursor-pointer"><input type="checkbox" checked={onlyKnown} onChange={e => setOnlyKnown(e.target.checked)} className="accent-[#FA5600]" /> Only known customers (registered / logged in)</label>
+          {data.visitors.length === 0 && <p className="text-xs text-gray-400">No visitors in this period.</p>}
+          {data.visitors.map((v: any) => (
+            <div key={v.vid} className="bg-white border-2 border-gray-100 rounded-2xl">
+              <button onClick={() => openTimeline(v.vid)} className="w-full text-left px-4 py-3 flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <p className={`text-sm font-black truncate ${v.customer ? 'text-[#FA5600]' : 'text-gray-800'}`}>{label(v)}</p>
+                  <p className="text-[11px] text-gray-400 truncate">{[v.city, v.device, v.browser, v.source && `from ${v.source}`].filter(Boolean).join(' · ')}</p>
+                </div>
+                <div className="text-right shrink-0">
+                  <p className="text-[11px] font-black text-gray-600">{v.productViews} products · {v.sessions} visit{v.sessions === 1 ? '' : 's'}</p>
+                  <p className="text-[10px] text-gray-400">{when(v.lastSeen)}</p>
+                </div>
+              </button>
+              {openVid === v.vid && (
+                <div className="px-4 pb-3 border-t border-gray-100 max-h-72 overflow-y-auto">
+                  {tlLoading && <p className="text-xs text-gray-400 py-3 animate-pulse">Loading…</p>}
+                  {timeline?.error && <p className="text-xs text-red-600 py-3">{timeline.error}</p>}
+                  {timeline?.events?.map((e: any, i: number) => (
+                    <div key={i} className="flex gap-3 py-1 text-xs"><span className="text-gray-400 shrink-0 w-24">{when(e.at)}</span><span className="text-gray-700 font-bold">{describe(e)}</span></div>
+                  ))}
+                  {v.customer?.phone && <a href={`https://wa.me/${String(v.customer.phone).replace(/[^0-9]/g, '').replace(/^(\d{10})$/, '91$1')}`} target="_blank" rel="noreferrer" className="inline-block mt-2 text-[11px] font-black text-green-600">Message on WhatsApp</a>}
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
