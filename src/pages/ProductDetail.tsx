@@ -3,6 +3,7 @@ import { useCart } from '../context/CartContext';
 import { useState, useEffect, useRef } from 'react';
 import { ArrowLeft, ShoppingBag, Check, Star, ChevronLeft, ChevronRight, ZoomIn } from 'lucide-react';
 import { cn } from '../lib/utils';
+import { track } from '../lib/track';
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 // A video FILE (e.g. the animated .mp4 made in the admin Video section, hosted on Cloudinary) plays directly in a <video> tag
@@ -101,6 +102,11 @@ export function ProductDetail() {
       .catch(() => setProduct(null))
       .finally(() => setLoading(false));
   }, [id]);
+
+  // Visitor tracking: one "product viewed" per product opened (anonymous)
+  useEffect(() => {
+    if (product?._id) track('product_view', { productId: String(product._id), productName: product.name, category: product.category });
+  }, [product?._id]);
 
   // ─── Fetch real reviews ──────────────────────────────────────────────────
   useEffect(() => {
@@ -234,6 +240,7 @@ export function ProductDetail() {
   const handleAddItem = () => {
     if (isOutOfStock) return;
     addItem(product);
+    track('add_to_list', { productId: String(product._id || ''), productName: product.name, category: product.category });
     setIsRecentlyAdded(true);
     setTimeout(() => setIsRecentlyAdded(false), 1500);
   };
