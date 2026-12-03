@@ -1786,7 +1786,9 @@ export default async function handler(req, res) {
     // Without ensure, a category that is not in the shop's list is ignored, so a typo can never create a stray category.
     if (req.method === 'POST' && req.query.applyClassification === 'true') {
       const updates = (Array.isArray(req.body?.updates) ? req.body.updates : []).filter(u => u && u.id).slice(0, 400);
-      if (updates.length === 0) return res.status(400).json({ error: 'updates are required' });
+      // "Checked by AI" note: every product the admin reviewed (changed, declined, or already correct) gets marked, so the next run skips it
+      const reviewed = (Array.isArray(req.body?.reviewedIds) ? req.body.reviewedIds : []).map(String).filter(id => ObjectId.isValid(id)).slice(0, 500);
+      if (updates.length === 0 && reviewed.length === 0) return res.status(400).json({ error: 'updates are required' });
       try {
         const catCol = db.collection('categories');
         const tx = await loadTaxonomy(db);
@@ -1814,9 +1816,18 @@ export default async function handler(req, res) {
           set.updatedAt = new Date();
           ops.push({ updateOne: { filter: { _id: new ObjectId(String(u.id)) }, update: { $set: set } } });
         }
-        if (ops.length === 0) return res.status(200).json({ success: true, modified: 0, created: [] });
-        const r = await collection.bulkWrite(ops, { ordered: false });
-        return res.status(200).json({ success: true, modified: r.modifiedCount, matched: r.matchedCount, created: Array.from(new Set(createdAll)) });
+        let modified = 0, matched = 0;
+        if (ops.length) { const r = await collection.bulkWrite(ops, { ordered: false }); modified = r.modifiedCount; matched = r.matchedCount; }
+        let marked = 0;
+        if (reviewed.length) {
+          const done = req.body?.tasks || {};
+          const markSet = { aiOrganizedAt: new Date() };
+          if (done.category) markSet['aiOrganizedTasks.category'] = true;
+          if (done.age) markSet['aiOrganizedTasks.age'] = true;
+          const m = await collection.updateMany({ _id: { $in: reviewed.map(id => new ObjectId(id)) } }, { $set: markSet });
+          marked = m.modifiedCount;
+        }
+        return res.status(200).json({ success: true, modified, matched, marked, created: Array.from(new Set(createdAll)) });
       } catch (error) {
         console.error('Apply classification error:', error);
         return res.status(500).json({ error: error.message || 'Could not save the changes' });
