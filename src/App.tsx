@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { requestNotificationPermission, useFirebaseNotifications } from './hooks/useNotifications';
-import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
+import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom';
+import { trackPageview } from './lib/track';
 import { CartProvider } from './context/CartContext';
 import { AppDataProvider, useAppData } from './context/AppDataContext';
 import { AuthProvider, useAuth } from './context/AuthContext';
@@ -35,6 +36,13 @@ function RoleGuard({ allow, redirectTo, children }: {
   if (!user) return <Navigate to="/pos-login" replace />;
   if (!allow.includes(user.role as any)) return <Navigate to={redirectTo} replace />;
   return <>{children}</>;
+}
+
+// Records each public page a visitor opens (anonymous; staff are never tracked). See src/lib/track.ts
+function RouteTracker() {
+  const loc = useLocation();
+  useEffect(() => { trackPageview(loc.pathname + loc.search); }, [loc.pathname, loc.search]);
+  return null;
 }
 
 // Captures the install prompt on Android Chrome
@@ -353,6 +361,7 @@ function AppShell() {
 export default function App() {
   return (
     <BrowserRouter>
+      <RouteTracker />
       <AuthProvider>
         <CartProvider>
           <AppDataProvider>
