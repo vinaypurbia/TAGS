@@ -1343,6 +1343,13 @@ function normalizeClassification(o, tx) {
   return out;
 }
 
+// A suggested product name from the AI, tidied: single spaces, no quotes, no trailing punctuation, sensible length
+function cleanSuggestedName(v) {
+  let n = String(v ?? '').replace(/["“”]/g, '').replace(/\s+/g, ' ').trim().replace(/[\s.,;:\-–—]+$/, '');
+  if (n.length < 3) return '';
+  return n.slice(0, 100);
+}
+
 // Classifies a batch of existing products (name + current category + picture) for the mass tidy-up tool
 async function classifyProducts(items, tasks, tx) {
   const parts = [];
@@ -1364,8 +1371,13 @@ async function classifyProducts(items, tasks, tx) {
         `Never invent a new category when an existing one fits; use plain shop-style names such as "RC Toys" or "Musical Toys".\n`
       : '') +
     (tasks.age ? `\nAGE GROUP. ${AGE_RULES_TEXT}\n` : '') +
+    (tasks.name ? `\nNAME. The names we got from suppliers are often odd or just codes. Look closely at each item's picture and its PACKAGING and read any text printed on the box or package (English words, model names, model numbers). ` +
+        `"suggestedName": a clear product name exactly as the packaging calls it, in Title Case, at most 60 characters, the way a customer would search for it in a shop (product type + the distinctive name printed on the pack, e.g. "Mini Funny Mobile Phone" or "Remote Control Land Rover Car"). ` +
+        `Leave out supplier jargon (BULK, WHOLESALE, ITEM NO, carton or pack counts). Add a model number at the end only when it is printed prominently on the packaging. Never invent a brand or words that are not visible. ` +
+        `If the packaging has no readable text, name the toy by what it clearly is. If the item has no picture, or the current name already matches the packaging, return the current name unchanged. ` +
+        `"nameSource": "packaging" when you read the name from printed text, "picture" when you named it from what the toy looks like, "unchanged" when you kept the current name.\n` : '') +
     `\nReturn ONLY a JSON array with EXACTLY ${items.length} elements in the SAME ORDER as the items: [{"item": <item number>` +
-    (tasks.category ? `, "category": string, "subcategory": string, "newCategory": object|null` : '') + (tasks.age ? `, "ageGroups": string[]` : '') + `}]` });
+    (tasks.category ? `, "category": string, "subcategory": string, "newCategory": object|null` : '') + (tasks.age ? `, "ageGroups": string[]` : '') + (tasks.name ? `, "suggestedName": string, "nameSource": string` : '') + `}]` });
 
   const out = await callGemini(parts);
   let arr = Array.isArray(out) ? out : (out && typeof out === 'object' ? (Object.values(out).find(Array.isArray) || null) : null);
@@ -1378,6 +1390,7 @@ async function classifyProducts(items, tasks, tx) {
     map[it.id] = {
       ...(tasks.category ? { category: n.category, subcategory: n.subcategory, newCategory: n.newCategory } : {}),
       ...(tasks.age ? { ageGroups: n.ageGroups } : {}),
+      ...(tasks.name ? { suggestedName: cleanSuggestedName(hit.suggestedName), nameSource: ['packaging', 'picture', 'unchanged'].includes(hit.nameSource) ? hit.nameSource : '' } : {}),
     };
   });
   return map;
@@ -1742,8 +1755,8 @@ export default async function handler(req, res) {
       const list = (Array.isArray(req.body?.items) ? req.body.items : []).filter(i => i && i.id && i.name).slice(0, 8)
         .map(i => ({ id: String(i.id), name: String(i.name).slice(0, 200), category: String(i.category || ''), subcategory: String(i.subcategory || ''), imageUrl: i.imageUrl ? String(i.imageUrl) : '' }));
       if (list.length === 0) return res.status(400).json({ error: 'items are required' });
-      const tasks = { category: req.body?.tasks?.category !== false, age: req.body?.tasks?.age !== false };
-      if (!tasks.category && !tasks.age) return res.status(400).json({ error: 'Choose at least one thing to check' });
+      const tasks = { category: req.body?.tasks?.category !== false, age: req.body?.tasks?.age !== false, name: req.body?.tasks?.name === true };
+      if (!tasks.category && !tasks.age && !tasks.name) return res.status(400).json({ error: 'Choose at least one thing to check' });
       try {
         const tx = await loadTaxonomy(db);
         if (tasks.category && tx.mains.length === 0) return res.status(400).json({ error: 'There are no categories yet. Add your categories in the CATS tab first.' });
@@ -1795,6 +1808,7 @@ export default async function handler(req, res) {
         const lc = v => String(v || '').trim().toLowerCase();
         const createdAll = [];
         const ops = [];
+        const renamed = [];
         for (const u of updates) {
           if (!ObjectId.isValid(String(u.id))) continue;
           const set = {};
@@ -1812,18 +1826,33 @@ export default async function handler(req, res) {
             }
           }
           if (Array.isArray(u.ageGroups)) set.ageGroups = AGE_KEYS.filter(k => u.ageGroups.map(String).includes(k)).slice(0, 3);
+          // New name (e.g. read from the packaging): the old supplier name is kept as a search alias, so searching it still finds the product
+          const newName = typeof u.name === 'string' ? cleanSuggestedName(u.name) : '';
+          const oldName = typeof u.oldName === 'string' ? u.oldName.trim().slice(0, 150) : '';
+          if (newName && oldName && newName.toLowerCase() !== oldName.toLowerCase()) { set.name = newName; renamed.push({ id: String(u.id), name: newName }); }
           if (Object.keys(set).length === 0) continue;
           set.updatedAt = new Date();
-          ops.push({ updateOne: { filter: { _id: new ObjectId(String(u.id)) }, update: { $set: set } } });
+          const upd = { $set: set };
+          if (set.name) upd.$addToSet = { altNames: oldName };
+          ops.push({ updateOne: { filter: { _id: new ObjectId(String(u.id)) }, update: upd } });
         }
         let modified = 0, matched = 0;
         if (ops.length) { const r = await collection.bulkWrite(ops, { ordered: false }); modified = r.modifiedCount; matched = r.matchedCount; }
+        // A new name also reaches old purchase orders and past sales (display name only — prices and quantities stay as they were)
+        for (const rn of renamed) {
+          try {
+            await purchaseOrders.updateMany({ 'items.productId': rn.id }, { $set: { 'items.$[elem].productName': rn.name } }, { arrayFilters: [{ 'elem.productId': rn.id }] });
+            await purchaseOrders.updateMany({ 'receivedItems.productId': rn.id }, { $set: { 'receivedItems.$[elem].productName': rn.name } }, { arrayFilters: [{ 'elem.productId': rn.id }] });
+            await salesCol.updateMany({ 'items.productId': rn.id }, { $set: { 'items.$[elem].productName': rn.name } }, { arrayFilters: [{ 'elem.productId': rn.id }] });
+          } catch (e) { console.error('Rename cascade failed (product still renamed):', e.message); }
+        }
         let marked = 0;
         if (reviewed.length) {
           const done = req.body?.tasks || {};
           const markSet = { aiOrganizedAt: new Date() };
           if (done.category) markSet['aiOrganizedTasks.category'] = true;
           if (done.age) markSet['aiOrganizedTasks.age'] = true;
+          if (done.name) markSet['aiOrganizedTasks.name'] = true;
           const m = await collection.updateMany({ _id: { $in: reviewed.map(id => new ObjectId(id)) } }, { $set: markSet });
           marked = m.modifiedCount;
         }
@@ -2339,6 +2368,7 @@ export default async function handler(req, res) {
           { description: { $regex: q, $options: 'i' } },
           { category:    { $regex: q, $options: 'i' } },
           { subcategory: { $regex: q, $options: 'i' } },
+          { altNames:    { $regex: q, $options: 'i' } },   // former supplier names after a rename
         ];
       }
 
