@@ -22,7 +22,7 @@ interface Product {
   image?: string;
   stock?: any;   // stock/inventory info attached by the products API (when available)
   aiOrganizedAt?: string;                                         // when "Organise with AI" last reviewed this product
-  aiOrganizedTasks?: { category?: boolean; age?: boolean };       // what it checked (categories and/or age group)
+  aiOrganizedTasks?: { category?: boolean; age?: boolean; name?: boolean };       // what it checked (categories and/or age group)
 }
 
 interface EditState {
@@ -1929,12 +1929,13 @@ function SupplierImagesModal({ products, onClose, onApplied }: {
 // fits it proposes a NEW category, which is created only if you approve it. Nothing is saved until you review and press Save.
 function AiOrganizeModal({ products, categories, onClose, onApplied }: {
   products: Product[]; categories: any[]; onClose: () => void;
-  onApplied: (updates: { id: string; category?: string; subcategory?: string; ageGroups?: string[] }[], categoriesChanged: boolean, reviewed?: { ids: string[]; tasks: { category: boolean; age: boolean } }) => void;
+  onApplied: (updates: { id: string; category?: string; subcategory?: string; ageGroups?: string[]; name?: string }[], categoriesChanged: boolean, reviewed?: { ids: string[]; tasks: { category: boolean; age: boolean; name: boolean } }) => void;
 }) {
   type NewCat = { category: string; subcategory: string; categoryIsNew: boolean };
-  type Row = { category?: string; subcategory?: string; newCategory?: NewCat | null; ageGroups?: string[] };
+  type Row = { category?: string; subcategory?: string; newCategory?: NewCat | null; ageGroups?: string[]; suggestedName?: string; nameSource?: string };
   const [doCategory, setDoCategory] = useState(true);
   const [doAge, setDoAge] = useState(true);
+  const [doName, setDoName] = useState(false);   // AI reads the picture + packaging and suggests a clearer product name
   const [onlyTodo, setOnlyTodo] = useState(false);
   const [skipChecked, setSkipChecked] = useState(true);   // skip products this tool already reviewed on an earlier run
   const [phase, setPhase] = useState<'setup' | 'running' | 'review' | 'saving' | 'done'>('setup');
@@ -1950,8 +1951,8 @@ function AiOrganizeModal({ products, categories, onClose, onApplied }: {
   const subsOf = (name: string) => { const m = mains.find((c: any) => c.name === name); return m ? categories.filter((c: any) => c.parentId === String(m._id)) : []; };
 
   // Reviewed earlier = noted by this tool for every task being run now (category and/or age)
-  const alreadyChecked = (p: Product) => !!p.aiOrganizedAt && (!doCategory || !!p.aiOrganizedTasks?.category) && (!doAge || !!p.aiOrganizedTasks?.age);
-  const baseList = products.filter(p => p.name?.trim() && (!onlyTodo || (doAge && !(p.ageGroups?.length)) || (doCategory && !(p.category || '').trim())));
+  const alreadyChecked = (p: Product) => !!p.aiOrganizedAt && (!doCategory || !!p.aiOrganizedTasks?.category) && (!doAge || !!p.aiOrganizedTasks?.age) && (!doName || !!p.aiOrganizedTasks?.name);
+  const baseList = products.filter(p => p.name?.trim() && (!(doName && !doCategory && !doAge) || !!getImg(p)) && (!onlyTodo || (doAge && !(p.ageGroups?.length)) || (doCategory && !(p.category || '').trim())));
   const checkedEarlier = baseList.filter(alreadyChecked).length;
   const list = skipChecked ? baseList.filter(p => !alreadyChecked(p)) : baseList;
   const newKey = (n: NewCat) => `${n.category}||${n.subcategory}`;
@@ -1963,9 +1964,10 @@ function AiOrganizeModal({ products, categories, onClose, onApplied }: {
     const catChange = doCategory && !r.newCategory && !!r.category && (r.category !== (p.category || '') || (!!r.subcategory && r.subcategory !== (p.subcategory || '')));
     const newCat = doCategory && r.newCategory ? r.newCategory : null;
     const ageChange = doAge && !!r.ageGroups && r.ageGroups.length > 0 && !sameAges(r.ageGroups, p.ageGroups);
-    return { catChange, newCat, ageChange };
+    const nameChange = doName && !!r.suggestedName?.trim() && r.suggestedName.trim().toLowerCase() !== (p.name || '').trim().toLowerCase();
+    return { catChange, newCat, ageChange, nameChange };
   };
-  const reviewList = list.filter(p => { const c = changesFor(p); return c && (c.catChange || c.newCat || c.ageChange); });
+  const reviewList = list.filter(p => { const c = changesFor(p); return c && (c.catChange || c.newCat || c.ageChange || c.nameChange); });
   const checkedOk = list.filter(p => results[p._id] && !reviewList.includes(p)).length;
   const notChecked = list.filter(p => results[p._id] === undefined).length;
   const newPairs = Array.from(new Map(reviewList.map(p => changesFor(p)!.newCat).filter((n): n is NewCat => !!n).map(n => [newKey(n), n])).values());
@@ -1982,7 +1984,7 @@ function AiOrganizeModal({ products, categories, onClose, onApplied }: {
       try {
         const res = await fetch('/api/products?classifyProducts=true', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ items: chunk.map(p => ({ id: p._id, name: p.name, category: p.category || '', subcategory: p.subcategory || '', imageUrl: getImg(p) || '' })), tasks: { category: doCategory, age: doAge } }),
+          body: JSON.stringify({ items: chunk.map(p => ({ id: p._id, name: p.name, category: p.category || '', subcategory: p.subcategory || '', imageUrl: getImg(p) || '' })), tasks: { category: doCategory, age: doAge, name: doName } }),
         });
         const text = await res.text();
         let data: any; try { data = JSON.parse(text); } catch { throw new Error('The server took too long or sent an error. Please try again.'); }
@@ -2003,7 +2005,8 @@ function AiOrganizeModal({ products, categories, onClose, onApplied }: {
       const r = acc[p._id]; if (!r) return;
       const catChange = doCategory && !r.newCategory && !!r.category && (r.category !== (p.category || '') || (!!r.subcategory && r.subcategory !== (p.subcategory || '')));
       const ageChange = doAge && !!r.ageGroups && r.ageGroups.length > 0 && !sameAges(r.ageGroups, p.ageGroups);
-      if (catChange || (doCategory && r.newCategory) || ageChange) ids.add(p._id);
+      const nameChange = doName && !!r.suggestedName?.trim() && r.suggestedName.trim().toLowerCase() !== (p.name || '').trim().toLowerCase();
+      if (catChange || (doCategory && r.newCategory) || ageChange || nameChange) ids.add(p._id);
     });
     setPicked(ids);
     setPhase('review');
@@ -2018,7 +2021,8 @@ function AiOrganizeModal({ products, categories, onClose, onApplied }: {
       if (c.catChange) { u.category = r.category; u.subcategory = r.subcategory || ''; }
       else if (c.newCat && approvedNew[newKey(c.newCat)]) { u.category = c.newCat.category; u.subcategory = c.newCat.subcategory; u.ensure = true; }
       if (c.ageChange) u.ageGroups = r.ageGroups;
-      if (u.category !== undefined || u.ageGroups !== undefined) updates.push(u);
+      if (c.nameChange) { u.name = r.suggestedName!.trim(); u.oldName = p.name; }
+      if (u.category !== undefined || u.ageGroups !== undefined || u.name !== undefined) updates.push(u);
     });
     let ok = 0, failed = 0; const created: string[] = []; const failedIds = new Set<string>();
     for (let i = 0; i < updates.length; i += 80) {
@@ -2032,7 +2036,7 @@ function AiOrganizeModal({ products, categories, onClose, onApplied }: {
       setSaveInfo({ ok, failed, created, checked: 0 });
     }
     // Put a "checked by AI" note on every product that was reviewed (changed, left as it is, or already correct), except any that failed to save
-    const tasks = { category: doCategory, age: doAge };
+    const tasks = { category: doCategory, age: doAge, name: doName };
     const reviewedIds = list.filter(p => results[p._id] && !failedIds.has(p._id)).map(p => p._id);
     let checked = 0;
     for (let i = 0; i < reviewedIds.length; i += 400) {
@@ -2043,7 +2047,7 @@ function AiOrganizeModal({ products, categories, onClose, onApplied }: {
         if (res.ok && data.success) checked += chunk.length;
       } catch { /* the changes themselves are saved; only the note is missing */ }
     }
-    onApplied(updates.map(u => ({ id: u.id, category: u.category, subcategory: u.subcategory, ageGroups: u.ageGroups })), created.length > 0, { ids: reviewedIds.slice(0, checked), tasks });
+    onApplied(updates.map(u => ({ id: u.id, category: u.category, subcategory: u.subcategory, ageGroups: u.ageGroups, name: u.name })), created.length > 0, { ids: reviewedIds.slice(0, checked), tasks });
     setSaveInfo({ ok, failed, created, checked });
     setPhase('done');
   };
@@ -2075,6 +2079,7 @@ function AiOrganizeModal({ products, categories, onClose, onApplied }: {
               <div className="space-y-2">
                 <label className="flex items-start gap-2 text-xs text-gray-700 cursor-pointer"><input type="checkbox" checked={doCategory} onChange={e => setDoCategory(e.target.checked)} className="mt-0.5 accent-[#FA5600]" /><span><b>Fix categories &amp; sub-categories</b> — move products that are in the wrong place; suggest a new category when none of yours fits</span></label>
                 <label className="flex items-start gap-2 text-xs text-gray-700 cursor-pointer"><input type="checkbox" checked={doAge} onChange={e => setDoAge(e.target.checked)} className="mt-0.5 accent-[#FA5600]" /><span><b>Assign age groups</b> — 0–2, 3–5, 6–8, 9–12, 13+ (used by the customers' age filter)</span></label>
+                <label className="flex items-start gap-2 text-xs text-gray-700 cursor-pointer"><input type="checkbox" checked={doName} onChange={e => setDoName(e.target.checked)} className="mt-0.5 accent-[#FA5600]" /><span><b>Suggest a clearer name from the picture &amp; packaging</b> — AI reads the text printed on the box and suggests the name the pack uses, so customers' searches find it. Only products with a picture. The old supplier name is kept as a hidden search word.</span></label>
                 <label className="flex items-start gap-2 text-xs text-gray-700 cursor-pointer"><input type="checkbox" checked={skipChecked} onChange={e => setSkipChecked(e.target.checked)} className="mt-0.5 accent-[#FA5600]" /><span><b>Skip products already checked on an earlier run</b> — each product you save here gets a note, so every run carries on with the next unchecked ones{checkedEarlier > 0 ? ` (${checkedEarlier} in this list)` : ''}</span></label>
                 <label className="flex items-start gap-2 text-xs text-gray-600 cursor-pointer"><input type="checkbox" checked={onlyTodo} onChange={e => setOnlyTodo(e.target.checked)} className="mt-0.5 accent-[#FA5600]" /><span>Only products that have no age group yet{doCategory ? ' or no category' : ''}</span></label>
               </div>
@@ -2132,6 +2137,17 @@ function AiOrganizeModal({ products, categories, onClose, onApplied }: {
                     {getImg(p) && <img src={getImg(p) || undefined} alt="" className="w-14 h-14 rounded-lg object-cover border border-gray-100 shrink-0" />}
                     <div className="flex-1 min-w-0 space-y-1.5">
                       <p className="text-xs font-black text-gray-800 truncate">{p.name}</p>
+                      {doName && c.nameChange && (
+                        <div className="text-[11px]">
+                          <p className="text-gray-400"><span className="font-black uppercase">Name now:</span> {p.name}</p>
+                          <div className="flex items-center gap-1.5 mt-0.5">
+                            <span className="text-gray-400 font-black">→</span>
+                            <input value={r.suggestedName || ''} onChange={e => setRow(p._id, { suggestedName: e.target.value })}
+                              className="flex-1 border-2 border-gray-200 rounded-lg px-2 py-1 text-xs font-black text-gray-800 focus:border-[#FA5600] outline-none" />
+                          </div>
+                          <p className="text-[10px] text-gray-400 mt-0.5">{r.nameSource === 'packaging' ? '📦 Read from the packaging' : r.nameSource === 'picture' ? '🖼 Named from the picture (no readable text on the pack)' : ''} — edit it if needed</p>
+                        </div>
+                      )}
                       {doCategory && (c.catChange || c.newCat) && (
                         <div className="text-[11px]">
                           <p className="text-gray-400"><span className="font-black uppercase">Now:</span> {p.category || '— none —'}{p.subcategory ? ` › ${p.subcategory}` : ''}</p>
@@ -2468,7 +2484,7 @@ export function ProductManagerEmbed() {
   const filtered = allProducts.filter(p => {
     if (search.trim()) {
       const q = search.toLowerCase();
-      if (!p.name?.toLowerCase().includes(q) && !p.category?.toLowerCase().includes(q) && !p.subcategory?.toLowerCase().includes(q)) return false;
+      if (!p.name?.toLowerCase().includes(q) && !p.category?.toLowerCase().includes(q) && !p.subcategory?.toLowerCase().includes(q) && !((p as any).altNames || []).some((a: string) => String(a).toLowerCase().includes(q))) return false;   // altNames = former supplier names
     }
     if (filterCategory && p.category !== filterCategory) return false;
     if (filterImage === 'has' && !getImg(p)) return false;
@@ -2664,8 +2680,8 @@ export function ProductManagerEmbed() {
               setAllProducts(prev => prev.map(p => {
                 const u = m.get(p._id);
                 let np: Product = p;
-                if (u) np = { ...np, ...(u.category !== undefined ? { category: u.category, subcategory: u.subcategory || '' } : {}), ...(u.ageGroups !== undefined ? { ageGroups: u.ageGroups } : {}) };
-                if (noted.has(p._id) && reviewed) np = { ...np, aiOrganizedAt: new Date().toISOString(), aiOrganizedTasks: { ...(np.aiOrganizedTasks || {}), ...(reviewed.tasks.category ? { category: true } : {}), ...(reviewed.tasks.age ? { age: true } : {}) } };
+                if (u) np = { ...np, ...(u.category !== undefined ? { category: u.category, subcategory: u.subcategory || '' } : {}), ...(u.ageGroups !== undefined ? { ageGroups: u.ageGroups } : {}), ...(u.name ? { name: u.name } : {}) };
+                if (noted.has(p._id) && reviewed) np = { ...np, aiOrganizedAt: new Date().toISOString(), aiOrganizedTasks: { ...(np.aiOrganizedTasks || {}), ...(reviewed.tasks.category ? { category: true } : {}), ...(reviewed.tasks.age ? { age: true } : {}), ...(reviewed.tasks.name ? { name: true } : {}) } };
                 return np;
               }));
               if (categoriesChanged) fetch('/api/categories').then(r => r.json()).then(c => setCategories(Array.isArray(c) ? c : [])).catch(() => {});
