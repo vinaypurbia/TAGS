@@ -3992,7 +3992,34 @@ function InvoiceImportSection() {
     const r = rows.find(x => x.id === id);
     const guessCode = (n: string) => n.split(/[\s,;|()]+/).map(t => t.replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, '')).find(t => /\d/.test(t) && t.replace(/[^A-Za-z0-9]/g, '').length >= 3 && !/^\d+(pcs|pc|in1|d|cm|mm|ml|kg|g)$/i.test(t)) || '';
     setSupQuery(r ? (r.itemCode || guessCode(r.name) || r.name) : ''); setSupResults([]); setSupNote('');
+    setWebQuery(r ? r.name : ''); setWebResults([]); setWebNote(''); setWebRound(0); setWebShown([]); setWebSearched(false);
   };
+  // Search the web for high-resolution pictures; the AI checks each one against the product. "Not right?" runs another round
+  // (different wording / result page) without repeating pictures already shown.
+  const [webQuery, setWebQuery] = useState('');
+  const [webResults, setWebResults] = useState<any[]>([]);
+  const [webBusy, setWebBusy] = useState(false);
+  const [webNote, setWebNote] = useState('');
+  const [webRound, setWebRound] = useState(0);
+  const [webShown, setWebShown] = useState<string[]>([]);
+  const [webSearched, setWebSearched] = useState(false);
+  const searchWeb = async (round: number) => {
+    const r = rows.find(x => x.id === viewId); if (!r) return;
+    setWebBusy(true); setWebNote(''); setWebSearched(true); setWebResults([]);
+    const exclude = round === 0 ? [] : webShown;
+    try {
+      const custom = webQuery.trim() && webQuery.trim().toLowerCase() !== r.name.trim().toLowerCase() ? webQuery.trim() : '';
+      const res = await fetch('/api/products?imageSearch=true', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: r.name, query: custom, attempt: round, exclude, refUrl: r.imageUrl || '', itemCode: r.itemCode || '', verify: true, minSize: 600 }) });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(d.code === 'NOT_CONFIGURED' ? 'Picture search is not set up yet: add SERPER_API_KEY (serper.dev) in your server settings.' : (d.error || `Search failed (${res.status})`));
+      const found: any[] = d.results || [];
+      setWebRound(round); setWebShown(round === 0 ? found.map(x => x.url) : [...webShown, ...found.map(x => x.url)]); setWebResults(found);
+      if (found.length === 0) setWebNote(round === 0 ? 'No large pictures found. Try other words.' : 'No more different pictures found. Try other words.');
+    } catch (e: any) { setWebNote(e.message || 'Search failed'); }
+    finally { setWebBusy(false); }
+  };
+
   const searchSupplierCatalogue = async () => {
     const site = normalizeSite(supplierSite);
     if (!site || !supQuery.trim()) return;
@@ -4425,6 +4452,36 @@ function InvoiceImportSection() {
                   className="w-full py-2.5 bg-[#FA5600] text-white font-black uppercase tracking-widest text-xs rounded-xl hover:bg-[#E04A00] transition disabled:opacity-50 flex items-center justify-center gap-2">
                   {applying ? <><RefreshCw className="w-3.5 h-3.5 animate-spin" /> Working…</> : <><Upload className="w-3.5 h-3.5" /> Upload picture from this computer</>}
                 </button>
+                <div className="space-y-2 border border-orange-100 rounded-xl p-3 bg-orange-50/40">
+                  <span className="text-[10px] font-black uppercase tracking-widest text-gray-500">Search the web — pictures checked by AI</span>
+                  <div className="flex gap-2">
+                    <input value={webQuery} onChange={e => setWebQuery(e.target.value)} onKeyDown={e => e.key === 'Enter' && searchWeb(0)} placeholder="Product name or search words"
+                      className="flex-1 text-xs border border-gray-200 rounded-xl px-3 py-2 focus:outline-none focus:border-[#FA5600] bg-white" disabled={applying} />
+                    <button onClick={() => searchWeb(0)} disabled={webBusy || applying || !webQuery.trim()}
+                      className="px-4 py-2 bg-[#FA5600] text-white text-[11px] font-black uppercase tracking-widest rounded-xl hover:bg-[#E04A00] disabled:opacity-50">{webBusy && !webSearched ? '…' : 'Search'}</button>
+                  </div>
+                  {webBusy && <p className="text-[11px] text-gray-500 font-bold animate-pulse">Searching and checking pictures…</p>}
+                  {webNote && <p className="text-[11px] text-red-600 font-bold">{webNote}</p>}
+                  {webResults.length > 0 && (
+                    <div className="grid grid-cols-3 sm:grid-cols-4 gap-2 max-h-72 overflow-y-auto">
+                      {webResults.map((c: any, i: number) => (
+                        <button key={c.url + i} onClick={() => viewRow && applyPicture(viewRow, c.url, 'link')} disabled={applying}
+                          className="border border-gray-200 hover:border-[#FA5600] rounded-lg bg-white overflow-hidden text-left transition disabled:opacity-50" title={c.title}>
+                          <img src={c.thumb || c.url} alt="" loading="lazy" className="w-full aspect-square object-cover bg-gray-100"
+                            onError={e => { const im = e.currentTarget; if (im.src !== c.url) im.src = c.url; else im.style.opacity = '0.2'; }} />
+                          <div className="px-1.5 py-1 space-y-0.5">
+                            <p className="text-[9px] font-black text-gray-700">{c.width && c.height ? `${c.width}×${c.height}` : 'size ?'}</p>
+                            {c.aiMatch !== undefined && <span title={c.aiNote || ''} className={`inline-block text-[9px] font-black px-1.5 py-0.5 rounded-full ${c.aiMatch >= 75 ? 'bg-green-100 text-green-700' : c.aiMatch >= 50 ? 'bg-amber-100 text-amber-700' : 'bg-red-100 text-red-600'}`}>AI {c.aiMatch}%{c.aiClean === false ? ' · text/watermark' : ''}</span>}
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  {webSearched && !webBusy && (
+                    <button onClick={() => searchWeb(webRound + 1)} disabled={applying}
+                      className="px-3 py-2 bg-gray-900 text-white text-[11px] font-black uppercase tracking-widest rounded-lg hover:bg-gray-700 disabled:opacity-50">↻ Not right? Show different pictures</button>
+                  )}
+                </div>
                 {normalizeSite(supplierSite) && (
                   <div className="space-y-2 border border-gray-100 rounded-xl p-3 bg-gray-50/60">
                     <span className="text-[10px] font-black uppercase tracking-widest text-gray-500">Search the supplier's catalogue</span>
