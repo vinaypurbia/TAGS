@@ -612,7 +612,7 @@ function imageSearchProvider() {
 }
 function searchError(message, code) { const e = new Error(message); e.code = code; return e; }
 
-async function fetchImageCandidates(query) {
+async function fetchImageCandidates(query, page = 1) {
   const provider = imageSearchProvider();
   if (!provider) throw searchError('Picture search is not set up yet. Add SERPER_API_KEY (or SERPAPI_API_KEY) in your server settings.', 'NOT_CONFIGURED');
   let r, raw = [];
@@ -623,13 +623,13 @@ async function fetchImageCandidates(query) {
   if (provider === 'serper') {
     r = await fetch('https://google.serper.dev/images', {
       method: 'POST', headers: { 'X-API-KEY': process.env.SERPER_API_KEY, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ q: query, gl: 'in', num: 20 }), signal: AbortSignal.timeout(15000),
+      body: JSON.stringify({ q: query, gl: 'in', num: 20, ...(page > 1 ? { page } : {}) }), signal: AbortSignal.timeout(15000),
     });
     guard(r.status); if (!r.ok) throw searchError(`Picture search failed (${r.status})`, 'FAILED');
     const d = await r.json();
     raw = (d.images || []).map(x => ({ url: x.imageUrl, thumb: x.thumbnailUrl, width: +x.imageWidth || 0, height: +x.imageHeight || 0, title: x.title || '', source: x.source || x.domain || '', page: x.link || '' }));
   } else if (provider === 'serpapi') {
-    r = await fetch(`https://serpapi.com/search.json?engine=google_images&gl=in&q=${encodeURIComponent(query)}&api_key=${encodeURIComponent(process.env.SERPAPI_API_KEY)}`, { signal: AbortSignal.timeout(20000) });
+    r = await fetch(`https://serpapi.com/search.json?engine=google_images&gl=in${page > 1 ? `&ijn=${page - 1}` : ''}&q=${encodeURIComponent(query)}&api_key=${encodeURIComponent(process.env.SERPAPI_API_KEY)}`, { signal: AbortSignal.timeout(20000) });
     guard(r.status); if (!r.ok) throw searchError(`Picture search failed (${r.status})`, 'FAILED');
     const d = await r.json();
     if (d.error) throw searchError(String(d.error), /run out|limit|quota/i.test(String(d.error)) ? 'QUOTA' : 'FAILED');
@@ -645,18 +645,73 @@ async function fetchImageCandidates(query) {
   return raw;
 }
 
-// Keeps big, usable pictures and ranks them: name match first, then size, then square-ish shape.
-async function searchProductImages(query, productName, minSize) {
-  const raw = await fetchImageCandidates(query);
+// A small preview of a candidate picture for the AI to look at (the search provider's thumbnail: fast and tiny)
+async function fetchThumbPart(url) {
+  try {
+    if (!/^https?:\/\//i.test(String(url || ''))) return null;
+    if (typeof assertPublicUrl === 'function') assertPublicUrl(url);
+    const r = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0 (compatible; TagsImageCheck/1.0)' }, signal: AbortSignal.timeout(7000) });
+    if (!r.ok) return null;
+    const ct = String(r.headers.get('content-type') || '').split(';')[0];
+    if (!ct.startsWith('image/')) return null;
+    const buf = Buffer.from(await r.arrayBuffer());
+    if (buf.length < 500 || buf.length > 700 * 1024) return null;
+    return { inline_data: { mime_type: ct, data: buf.toString('base64') } };
+  } catch { return null; }
+}
+
+// The AI looks at the candidates (and the shop's own photo of the product, when there is one) and says which show THIS product
+// and which are usable as clean shop photos. Returns [{ aiMatch 0-100, aiClean, aiNote }] aligned with the candidates, or null.
+async function aiVerifyCandidates(v, cands) {
+  const parts = [];
+  if (v.refPart) { parts.push({ text: "The shop's own photo of this product (may be small or rough):" }); parts.push(v.refPart); }
+  const thumbs = await Promise.all(cands.map(c => fetchThumbPart(c.thumb || c.url)));
+  let any = false;
+  cands.forEach((c, i) => {
+    if (thumbs[i]) { any = true; parts.push({ text: `CANDIDATE ${i + 1} (${c.width || '?'}x${c.height || '?'}, from ${String(c.source || '').slice(0, 40)}):` }); parts.push(thumbs[i]); }
+    else parts.push({ text: `CANDIDATE ${i + 1}: (picture could not be loaded)` });
+  });
+  if (!any) return null;
+  parts.push({ text:
+    `You are checking pictures found online for ONE product in an Indian toy & gadget shop: "${v.name}"${v.code ? ` (supplier item number ${v.code})` : ''}.\n` +
+    `For EACH numbered candidate decide:\n` +
+    `- "match" (0-100): how sure you are that it shows THIS exact product${v.refPart ? ' (compare it with the shop\'s own photo: same toy, same colours, same packaging artwork)' : ' (judging from the name)'}, not a similar or different toy. 90+ = clearly the same product; 50-80 = plausible; below 40 = a different product.\n` +
+    `- "clean": true when it is a clean product photo (one product, readable, no big seller watermark, no collage of many different products, no heavy text overlay); false otherwise.\n` +
+    `- "note": a few words, e.g. "same box", "different colour", "collage", "watermark", "lifestyle scene". Use "" if nothing to say.\n` +
+    `Return ONLY a JSON array with EXACTLY ${cands.length} elements in order: [{"n": 1, "match": 0-100, "clean": true|false, "note": string}]` });
+  const out = await callGemini(parts);
+  const arr = Array.isArray(out) ? out : (out && typeof out === 'object' ? (Object.values(out).find(Array.isArray) || null) : null);
+  if (!arr) return null;
+  return cands.map((c, i) => {
+    const h = arr.find(o => o && Number(o.n) === i + 1) || (arr.length === cands.length ? arr[i] : null);
+    if (!h) return {};
+    return { aiMatch: Math.max(0, Math.min(100, Math.round(Number(h.match) || 0))), aiClean: h.clean !== false, aiNote: String(h.note || '').slice(0, 60) };
+  });
+}
+
+// Different search wording (and result page) for each "recheck" round, so the same wrong pictures don't come back
+function imageQueryForAttempt(attempt, nm, cat, code, custom) {
+  const base = [nm, cat && !nm.toLowerCase().includes(cat.toLowerCase()) ? cat : ''].filter(Boolean).join(' ');
+  if (custom) return { q: attempt === 0 ? custom : `${custom} ${['packaging box', 'original pack', 'toy photo', 'buy online'][(attempt - 1) % 4]}`, page: 1 + Math.floor(attempt / 4) };
+  const k = attempt % 5;
+  const q = k === 0 ? base : k === 1 ? `${nm} toy packaging box` : k === 2 ? (code ? `${code} ${nm}` : `${nm} original pack photo`) : k === 3 ? `${nm} wholesale toy` : `${nm} buy online india`;
+  return { q, page: 1 + Math.floor(attempt / 5) };
+}
+
+// Keeps big, usable pictures and ranks them: name match first, then size, then square-ish shape. With `verify`, the AI then checks them
+// against the product and re-ranks. `exclude` = pictures already shown/rejected in earlier rounds.
+async function searchProductImages(query, productName, minSize, opts = {}) {
+  const { exclude = new Set(), page = 1, verify = null } = opts;
+  const raw = await fetchImageCandidates(query, page);
   const STOP = new Set(['the','and','for','with','set','pack','pcs','toy','toys','new','boys','girls','kids','size']);
   const tokens = String(productName || query).toLowerCase().replace(/[^\p{L}\p{N}\s]+/gu, ' ').split(/\s+/).filter(w => w.length > 2 && !STOP.has(w));
   const seen = new Set();
   const out = [];
   for (const c of raw) {
-    if (!c.url || !/^https?:\/\//i.test(c.url) || /\.(svg|gif)(\?|$)/i.test(c.url) || seen.has(c.url)) continue;
+    if (!c.url || !/^https?:\/\//i.test(c.url) || /\.(svg|gif)(\?|$)/i.test(c.url) || seen.has(c.url) || exclude.has(c.url)) continue;
     seen.add(c.url);
     const shortSide = Math.min(c.width || 0, c.height || 0);
-    if (c.width && c.height && shortSide < minSize) continue; // too small — only keep real high-resolution pictures
+    if (c.width && c.height && shortSide < minSize) continue; // too small → only keep real high-resolution pictures
     const hay = `${c.title} ${c.source} ${c.page}`.toLowerCase();
     const overlap = tokens.length ? tokens.filter(t => hay.includes(t)).length / tokens.length : 0;
     const ratio = c.width && c.height ? c.width / c.height : 1;
@@ -664,7 +719,20 @@ async function searchProductImages(query, productName, minSize) {
     const known = c.width && c.height ? 1 : 0;
     out.push({ ...c, score: overlap * 100 + Math.min(shortSide, 2400) / 24 + square * 12 + known * 5 });
   }
-  return out.sort((a, b) => b.score - a.score).slice(0, 8).map(({ score, ...rest }) => rest);
+  let list = out.sort((a, b) => b.score - a.score).slice(0, verify ? 10 : 8);
+  let aiChecked = false;
+  if (verify && GEMINI_API_KEY && list.length) {
+    try {
+      const marks = await aiVerifyCandidates(verify, list);
+      if (marks) {
+        aiChecked = true;
+        list = list.map((c, i) => ({ ...c, ...marks[i] }));
+        const rank = c => (c.aiMatch ?? 40) * 0.8 + (c.aiClean === false ? 0 : 20) + Math.min(Math.min(c.width || 0, c.height || 0), 2400) / 240;
+        list.sort((a, b) => rank(b) - rank(a));
+      }
+    } catch (e) { console.warn('Picture AI check failed:', e.message); }
+  }
+  return { results: list.slice(0, 8).map(({ score, ...rest }) => rest), aiChecked };
 }
 
 // Stores a picture at up to 2000×2000 (the normal import helper caps at 1000) and reports its final size.
@@ -1522,14 +1590,22 @@ export default async function handler(req, res) {
     // ── High-resolution picture search — POST /api/products?imageSearch=true  { name, category?, query?, minSize? } ──
     // → { results: [{ url, thumb, width, height, title, source, page }] }, best match first.
     if (req.method === 'POST' && req.query.imageSearch === 'true') {
-      const { name, category, query, minSize } = req.body || {};
+      const { name, category, query, minSize, attempt, exclude, itemCode, refUrl, verify } = req.body || {};
       const nm = String(name || '').trim();
       const cat = String(category || '').trim();
-      const q = String(query || [nm, cat && !nm.toLowerCase().includes(cat.toLowerCase()) ? cat : ''].filter(Boolean).join(' ')).trim();
-      if (!q) return res.status(400).json({ error: 'A product name or search text is required' });
+      const att = Math.max(0, Math.min(40, parseInt(attempt, 10) || 0));   // 0 = first search, 1+ = "recheck" rounds
+      const { q, page } = imageQueryForAttempt(att, nm, cat, String(itemCode || '').trim(), String(query || '').trim());
+      if (!String(q).trim()) return res.status(400).json({ error: 'A product name or search text is required' });
       try {
-        const results = await searchProductImages(q, nm || q, Math.max(300, Math.min(3000, Number(minSize) || 800)));
-        return res.status(200).json({ success: true, query: q, provider: imageSearchProvider(), results });
+        let verifyOpts = null;
+        if (verify !== false && GEMINI_API_KEY && nm) {
+          let refPart = null;
+          if (refUrl) { try { refPart = /cloudinary\.com/i.test(String(refUrl)) ? await imagePartFromAny({ imageUrl: String(refUrl) }) : await imagePartFromAny({ imageLink: String(refUrl) }); } catch { refPart = null; } }
+          verifyOpts = { name: nm, code: String(itemCode || '').trim(), refPart };
+        }
+        const ex = new Set((Array.isArray(exclude) ? exclude : []).map(String).slice(0, 200));
+        const { results, aiChecked } = await searchProductImages(q, nm || q, Math.max(300, Math.min(3000, Number(minSize) || 800)), { exclude: ex, page, verify: verifyOpts });
+        return res.status(200).json({ success: true, query: q, attempt: att, page, provider: imageSearchProvider(), aiChecked, results });
       } catch (error) {
         const status = error.code === 'NOT_CONFIGURED' ? 501 : error.code === 'QUOTA' ? 429 : error.code === 'BAD_KEY' ? 502 : 502;
         console.warn('Image search failed:', error.message);
