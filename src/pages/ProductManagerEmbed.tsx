@@ -192,12 +192,20 @@ function FilterPill({ label, active, onClick }: { label: string; active: boolean
 }
 
 // ─── High-resolution picture finder ──────────────────────────────────────────
-interface HdCandidate { url: string; thumb?: string; width: number; height: number; title: string; source: string; page: string; }
+interface HdCandidate { url: string; thumb?: string; width: number; height: number; title: string; source: string; page: string; aiMatch?: number; aiClean?: boolean; aiNote?: string; }
 
-const searchHdImages = async (p: { name: string; category?: string }, query?: string, minSize = 800): Promise<HdCandidate[]> => {
+// AI's verdict on a found picture: how sure it is that it shows THIS product, and whether it is a clean shop photo
+function AiBadge({ c }: { c: HdCandidate }) {
+  if (c.aiMatch === undefined) return null;
+  const m = c.aiMatch;
+  const cls = m >= 75 ? 'bg-green-100 text-green-700' : m >= 50 ? 'bg-amber-100 text-amber-700' : 'bg-red-100 text-red-600';
+  return <span title={c.aiNote || ''} className={`inline-block text-[9px] font-black px-1.5 py-0.5 rounded-full ${cls}`}>AI {m}%{c.aiClean === false ? ' · text/watermark' : ''}{c.aiNote && c.aiClean !== false ? ` · ${c.aiNote}` : ''}</span>;
+}
+
+const searchHdImages = async (p: { name: string; category?: string }, query?: string, minSize = 800, opts?: { attempt?: number; exclude?: string[]; refUrl?: string; itemCode?: string; verify?: boolean }): Promise<HdCandidate[]> => {
   const res = await fetch('/api/products?imageSearch=true', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name: p.name, category: p.category || '', query: query || '', minSize }),
+    body: JSON.stringify({ name: p.name, category: p.category || '', query: query || '', minSize, attempt: opts?.attempt || 0, exclude: opts?.exclude || [], refUrl: opts?.refUrl || '', itemCode: opts?.itemCode || '', verify: opts?.verify !== false }),
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) { const e: any = new Error(data.error || `Picture search failed (${res.status})`); e.code = data.code; throw e; }
@@ -495,12 +503,22 @@ function HdImageModal({ product, onClose, onApplied }: { product: Product; onClo
   const [cur, setCur] = useState<{ w: number; h: number } | null>(null);
   const img = getImg(product);
 
-  const search = async (q: string) => {
+  // Round 0 = first search. "Recheck" runs another round: different wording / result page, never showing a picture again that was already shown.
+  const [round, setRound] = useState(0);
+  const shownRef = useRef<string[]>([]);
+  const runSearch = async (q: string, nextRound: number) => {
     setLoading(true); setError(''); setErrorCode(''); setResults([]);
-    try { setResults(await searchHdImages(product, q === product.name ? '' : q)); }
-    catch (e: any) { setError(e.message || 'Picture search failed'); setErrorCode(e.code || ''); }
+    try {
+      if (nextRound === 0) shownRef.current = [];
+      const found = await searchHdImages(product, q === product.name ? '' : q, 800, { attempt: nextRound, exclude: shownRef.current, refUrl: img || '', itemCode: (product as any).sku || '', verify: true });
+      shownRef.current = [...shownRef.current, ...found.map(x => x.url)];
+      setRound(nextRound); setResults(found);
+      if (nextRound > 0 && found.length === 0) setError('No more different pictures found. Try other search words above.');
+    } catch (e: any) { setError(e.message || 'Picture search failed'); setErrorCode(e.code || ''); }
     finally { setLoading(false); }
   };
+  const search = (q: string) => runSearch(q, 0);
+  const recheck = () => runSearch(query, round + 1);
   useEffect(() => { if (img) measureImage(img).then(setCur); }, []);
   // The automatic search only runs when you open its tab, so no search credit is used unless you choose it
   useEffect(() => { if (tab === 'auto' && !searched) { setSearched(true); search(product.name); } }, [tab]);
@@ -562,15 +580,23 @@ function HdImageModal({ product, onClose, onApplied }: { product: Product; onClo
           )}
           {loading && <div className="py-12 text-center"><Loader2 className="w-7 h-7 text-[#FA5600] mx-auto animate-spin" /><p className="text-xs font-black text-gray-500 mt-2">Searching for high-resolution pictures…</p></div>}
           {!loading && !error && results.length === 0 && <p className="text-xs text-gray-400 text-center py-10">No high-resolution pictures found. Try different search words above.</p>}
+          {searched && !loading && (
+            <div className="flex items-center justify-between gap-2 mb-3">
+              <p className="text-[11px] text-gray-500 font-bold">{results.length > 0 ? `Round ${round + 1} · the AI checked each picture against “${product.name}”${img ? ' and your current photo' : ''}.` : ''}</p>
+              <button onClick={recheck} disabled={!!applying || !!done}
+                className="shrink-0 px-3 py-2 bg-gray-900 text-white text-[11px] font-black uppercase tracking-widest rounded-lg hover:bg-gray-700 disabled:opacity-50">↻ Not right? Show different pictures</button>
+            </div>
+          )}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
             {results.map((c, i) => (
               <button key={c.url} onClick={() => use(c)} disabled={!!applying || !!done}
                 className="group text-left border-2 border-gray-200 hover:border-[#FA5600] rounded-xl overflow-hidden transition disabled:opacity-60 relative">
                 <div className="aspect-square bg-gray-50"><img src={c.thumb || c.url} alt={c.title} className="w-full h-full object-cover" onError={e => { const t = e.currentTarget; if (t.src !== c.url) t.src = c.url; }} /></div>
-                {i === 0 && <span className="absolute top-1.5 left-1.5 bg-[#FA5600] text-white text-[8px] font-black uppercase px-1.5 py-0.5 rounded-full">Best match</span>}
+                {i === 0 && (c.aiMatch === undefined || c.aiMatch >= 75) && <span className="absolute top-1.5 left-1.5 bg-[#FA5600] text-white text-[8px] font-black uppercase px-1.5 py-0.5 rounded-full">Best match</span>}
                 {applying === c.url && <div className="absolute inset-0 bg-white/70 flex items-center justify-center"><Loader2 className="w-6 h-6 text-[#FA5600] animate-spin" /></div>}
                 <div className="p-2">
                   <p className="text-[11px] font-black text-gray-800">{sizeLabel(c.width, c.height)}</p>
+                  <AiBadge c={c} />
                   <p className="text-[9px] text-gray-400 truncate">{(c.source || '').replace(/^https?:\/\//, '')}</p>
                 </div>
               </button>
@@ -584,7 +610,7 @@ function HdImageModal({ product, onClose, onApplied }: { product: Product; onClo
 }
 
 // Many products at once: finds a better picture for each, you review, then apply the ones you tick.
-type HdRow = { product: Product; cur: { w: number; h: number } | null; options: HdCandidate[]; chosen: number; picked: boolean; note?: string };
+type HdRow = { product: Product; cur: { w: number; h: number } | null; options: HdCandidate[]; chosen: number; picked: boolean; note?: string; attempt: number; shown: string[]; busy?: boolean };
 
 function BulkHdImageModal({ products, onClose, onApplied }: { products: Product[]; onClose: () => void; onApplied: (updated: Product[]) => void }) {
   const [phase, setPhase] = useState<'setup' | 'working' | 'review' | 'saving' | 'queue' | 'done'>('setup');
@@ -644,20 +670,31 @@ function BulkHdImageModal({ products, onClose, onApplied }: { products: Product[
       const p = targets[i];
       setProgress({ done: i, total: targets.length, label: `Searching: ${p.name}` });
       try {
-        const options = (await searchHdImages(p)).slice(0, 4);
+        const options = (await searchHdImages(p, '', 800, { refUrl: getImg(p) || '', itemCode: (p as any).sku || '', verify: true })).slice(0, 5);
         const cur = sizes.get(p._id) || null;
         const best = options[0];
         const better = !!best && (!cur || Math.min(best.width || 0, best.height || 0) > Math.min(cur.w, cur.h) * 1.2 || !best.width);
-        out.push({ product: p, cur, options, chosen: 0, picked: better, note: options.length === 0 ? 'No high-resolution picture found' : undefined });
+        // ticked automatically only when the AI is fairly sure it is the right product; otherwise you decide
+        out.push({ product: p, cur, options, chosen: 0, picked: better && (best.aiMatch === undefined || best.aiMatch >= 60), attempt: 0, shown: options.map(o => o.url), note: options.length === 0 ? 'No high-resolution picture found' : undefined });
       } catch (e: any) {
         setError(e.message || 'Picture search failed'); setErrorCode(e.code || '');
         if (['QUOTA', 'NOT_CONFIGURED', 'BAD_KEY'].includes(e.code)) break;   // pointless to keep going
-        out.push({ product: p, cur: sizes.get(p._id) || null, options: [], chosen: 0, picked: false, note: e.message || 'Search failed' });
+        out.push({ product: p, cur: sizes.get(p._id) || null, options: [], chosen: 0, picked: false, attempt: 0, shown: [], note: e.message || 'Search failed' });
       }
       await new Promise(r => setTimeout(r, 600));
     }
     setRows(out);
     setPhase('review');
+  };
+
+  // "Not right?": another round for ONE product — different wording / result page, excluding everything already shown for it
+  const recheckRow = async (i: number, q?: string) => {
+    const r = rows[i]; if (!r || r.busy) return;
+    setRow(i, { busy: true, note: undefined });
+    try {
+      const found = (await searchHdImages(r.product, q || '', 800, { attempt: r.attempt + 1, exclude: r.shown, refUrl: getImg(r.product) || '', itemCode: (r.product as any).sku || '', verify: true })).slice(0, 5);
+      setRows(rs => rs.map((x, k) => k === i ? { ...x, options: found, chosen: 0, picked: false, busy: false, attempt: x.attempt + 1, shown: [...x.shown, ...found.map(o => o.url)], note: found.length === 0 ? 'No more different pictures found — try the Free tab or other words' : undefined } : x));
+    } catch (e: any) { setRows(rs => rs.map((x, k) => k === i ? { ...x, busy: false, note: e.message || 'Recheck failed' } : x)); }
   };
 
   const apply = async () => {
@@ -746,7 +783,7 @@ function BulkHdImageModal({ products, onClose, onApplied }: { products: Product[
                 </label>
               </div>
               <label className="flex items-center gap-2 text-xs text-gray-600 cursor-pointer"><input type="checkbox" checked={keepOld} onChange={e => setKeepOld(e.target.checked)} className="accent-[#FA5600]" /> Keep each old picture as an extra image</label>
-              {mode === 'auto' && <p className="text-[11px] text-gray-400">Each product uses one picture-search credit from your search provider. Products that already have a large enough picture are skipped without using a credit.</p>}
+              {mode === 'auto' && <p className="text-[11px] text-gray-400">Each product uses one picture-search credit from your search provider (and each Recheck uses one more). The AI then checks every picture against the product and shows a match score — tick only the ones that are right. Products that already have a large enough picture are skipped without using a credit.</p>}
             </>
           )}
 
@@ -787,10 +824,16 @@ function BulkHdImageModal({ products, onClose, onApplied }: { products: Product[
                               className={`w-20 text-left rounded-lg overflow-hidden border-2 ${k === r.chosen ? 'border-[#FA5600]' : 'border-gray-200 hover:border-gray-400'}`}>
                               <img src={c.thumb || c.url} alt="" className="w-20 h-20 object-cover" onError={e => { const t = e.currentTarget; if (t.src !== c.url) t.src = c.url; }} />
                               <p className="text-[9px] font-black text-gray-600 px-1 py-0.5">{sizeLabel(c.width, c.height)}</p>
+                              <div className="px-1 pb-1 max-w-[80px]"><AiBadge c={c} /></div>
                             </button>
                           ))}
                         </div>
                       )}
+                      <div className="flex items-center gap-2 mt-1.5">
+                        <button onClick={() => recheckRow(i)} disabled={r.busy}
+                          className="px-2.5 py-1 bg-gray-900 text-white text-[10px] font-black uppercase tracking-widest rounded-lg hover:bg-gray-700 disabled:opacity-50">{r.busy ? 'Searching…' : `↻ Not right? Recheck${r.attempt ? ` (round ${r.attempt + 1})` : ''}`}</button>
+                        {r.options.length > 0 && r.note && <span className="text-[10px] text-gray-400">{r.note}</span>}
+                      </div>
                     </div>
                   </div>
                 );
