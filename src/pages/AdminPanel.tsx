@@ -1,6 +1,7 @@
 import { StockVisibilityPanel } from '../components/StockVisibilityPanel';
 import AdminPushSetup from '../components/AdminPushSetup';
-import { useState, useEffect, useRef, useCallback, Fragment } from 'react';
+import { useState, useEffect, useRef, useCallback, Fragment, Component } from 'react';
+import type { ReactNode } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { ProductManagerEmbed } from './ProductManagerEmbed';
@@ -1409,7 +1410,7 @@ export function AdminPanel() {
           {activeSection === 'cleanup'    && <div className="max-w-2xl mx-auto"><CleanupSection /></div>}
           {activeSection === 'video'      && <div className="max-w-2xl mx-auto"><ProductVideoSection /></div>}
           {activeSection === 'imageQuality' && <div className="max-w-2xl mx-auto"><ImageQualitySection /></div>}
-          {activeSection === 'visitors' && <div className="max-w-4xl mx-auto"><VisitorsSection /></div>}
+          {activeSection === 'visitors' && <div className="max-w-4xl mx-auto"><SectionErrorBoundary><VisitorsSection /></SectionErrorBoundary></div>}
 
           {/* ── REVIEWS ── */}
           {activeSection === 'reviews' && <div className="max-w-4xl mx-auto"><ReviewsSection /></div>}
@@ -1678,6 +1679,20 @@ export function AdminPanel() {
   );
 }
 
+class SectionErrorBoundary extends Component<{ children: ReactNode }, { err: string }> {
+  state = { err: '' };
+  static getDerivedStateFromError(e: any) { return { err: String(e?.message || e) }; }
+  render() {
+    if (!this.state.err) return this.props.children;
+    return (
+      <div className="bg-red-50 border border-red-200 rounded-2xl p-5 text-sm text-red-700 font-bold">
+        Something went wrong on this screen ({this.state.err}).
+        <button onClick={() => this.setState({ err: '' })} className="ml-3 underline">Try again</button>
+      </div>
+    );
+  }
+}
+
 // ── Visitors report: who visits and what they browse (data from the module=track part of api/customers.js) ──────────────
 function VisitorsSection() {
   const { token } = useAuth();
@@ -1700,7 +1715,7 @@ function VisitorsSection() {
   useEffect(() => {
     let cancel = false; setLoading(true); setError(''); setData(null); setOpenVid(null);
     call(`report=${tab === 'overview' ? 'summary' : tab}&days=${days}${tab === 'visitors' && onlyKnown ? '&known=1' : ''}`)
-      .then(d => { if (!cancel) setData(d); }).catch(e => { if (!cancel) setError(e.message); }).finally(() => { if (!cancel) setLoading(false); });
+      .then(d => { if (!cancel) setData({ ...d, _for: tab }); }).catch(e => { if (!cancel) setError(e.message); }).finally(() => { if (!cancel) setLoading(false); });
     return () => { cancel = true; };
   }, [tab, days, onlyKnown]);
 
@@ -1737,7 +1752,7 @@ function VisitorsSection() {
       <div className="flex flex-wrap items-center gap-2 justify-between">
         <div className="flex gap-1.5 flex-wrap">
           {([['overview', 'Overview'], ['products', 'Products'], ['searches', 'Searches'], ['visitors', 'Visitors']] as const).map(([k, l]) => (
-            <button key={k} onClick={() => setTab(k)} className={`px-4 py-2 rounded-xl text-xs font-black uppercase tracking-widest transition ${tab === k ? 'bg-[#FA5600] text-white' : 'bg-gray-100 text-gray-500 hover:bg-gray-200'}`}>{l}</button>
+            <button key={k} onClick={() => { setData(null); setError(''); setTab(k); }} className={`px-4 py-2 rounded-xl text-xs font-black uppercase tracking-widest transition ${tab === k ? 'bg-[#FA5600] text-white' : 'bg-gray-100 text-gray-500 hover:bg-gray-200'}`}>{l}</button>
           ))}
         </div>
         <select value={days} onChange={e => setDays(Number(e.target.value))} className="border-2 border-gray-200 rounded-xl px-3 py-2 text-xs font-bold bg-white focus:border-[#FA5600] outline-none">
@@ -1748,7 +1763,7 @@ function VisitorsSection() {
       {loading && <p className="text-sm text-gray-400 font-bold animate-pulse py-8 text-center">Loading…</p>}
       {error && <p className="text-sm text-red-700 bg-red-50 border border-red-200 rounded-xl p-4 font-bold">{error}</p>}
 
-      {data && tab === 'overview' && (
+      {data && data._for === 'overview' && tab === 'overview' && (
         <div className="space-y-4">
           <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
             {[['Visitors', data.visitors], ['New', data.newVisitors], ['Returning', data.returningVisitors], ['Product views', data.productViews], ['Known customers', data.knownCustomers]].map(([l, v]) => (
@@ -1757,9 +1772,9 @@ function VisitorsSection() {
           </div>
           <div className="bg-white border-2 border-gray-100 rounded-2xl p-4">
             <p className="text-[10px] font-black uppercase tracking-widest text-gray-500 mb-3">Visitors per day</p>
-            {data.perDay.length === 0 ? <p className="text-xs text-gray-400">No visits recorded yet. Tracking starts once the updated site is live.</p> : (
+            {(data.perDay || []).length === 0 ? <p className="text-xs text-gray-400">No visits recorded yet. Tracking starts once the updated site is live.</p> : (
               <div className="flex items-end gap-1 h-32 overflow-x-auto">
-                {data.perDay.map((d: any) => (
+                {(data.perDay || []).map((d: any) => (
                   <div key={d.day} className="flex flex-col items-center justify-end shrink-0 w-7 h-full" title={`${d.day}: ${d.visitors} visitors`}>
                     <span className="text-[9px] font-black text-gray-500">{d.visitors}</span>
                     <div className="w-5 bg-[#FA5600] rounded-t" style={{ height: `${Math.max(4, (d.visitors / maxDay) * 90)}%` }} />
@@ -1770,22 +1785,22 @@ function VisitorsSection() {
             )}
           </div>
           <div className="grid sm:grid-cols-2 gap-3">
-            <Bars title="Where visitors come from" rows={data.sources} />
-            <Bars title="Devices" rows={data.devices} />
-            <Bars title="Top cities" rows={data.cities} />
-            <Bars title="Browsers" rows={data.browsers} />
+            <Bars title="Where visitors come from" rows={data.sources || []} />
+            <Bars title="Devices" rows={data.devices || []} />
+            <Bars title="Top cities" rows={data.cities || []} />
+            <Bars title="Browsers" rows={data.browsers || []} />
           </div>
         </div>
       )}
 
-      {data && tab === 'products' && (
+      {data && data._for === 'products' && tab === 'products' && (
         <div className="space-y-4">
           <div className="bg-white border-2 border-gray-100 rounded-2xl overflow-hidden">
             <div className="grid grid-cols-12 gap-2 px-4 py-2 bg-gray-50 text-[10px] font-black uppercase tracking-widest text-gray-500">
               <span className="col-span-6">Product</span><span className="col-span-2 text-right">Views</span><span className="col-span-2 text-right">Visitors</span><span className="col-span-2 text-right">Added</span>
             </div>
-            {data.products.length === 0 && <p className="text-xs text-gray-400 p-4">No product views yet.</p>}
-            {data.products.map((p: any) => (
+            {(data.products || []).length === 0 && <p className="text-xs text-gray-400 p-4">No product views yet.</p>}
+            {(data.products || []).map((p: any) => (
               <div key={p.productId} className="grid grid-cols-12 gap-2 px-4 py-2 border-t border-gray-100 items-center">
                 <div className="col-span-6 min-w-0"><p className="text-xs font-black text-gray-800 truncate">{p.name}</p><p className="text-[10px] text-gray-400 truncate">{p.category}{p.views >= 5 && p.adds === 0 ? ' · ' : ''}{p.views >= 5 && p.adds === 0 && <span className="text-amber-600 font-black">viewed a lot, never added</span>}</p></div>
                 <span className="col-span-2 text-right text-sm font-black text-gray-800">{p.views}</span>
@@ -1797,8 +1812,8 @@ function VisitorsSection() {
           <div className="bg-white border-2 border-gray-100 rounded-2xl p-4">
             <p className="text-[10px] font-black uppercase tracking-widest text-gray-500 mb-1">Came back to the same product 3+ times</p>
             <p className="text-[11px] text-gray-400 mb-2">Strong interest — a good moment to message them if they are a known customer.</p>
-            {data.repeatViewers.length === 0 && <p className="text-xs text-gray-400">None yet.</p>}
-            {data.repeatViewers.map((r: any, i: number) => (
+            {(data.repeatViewers || []).length === 0 && <p className="text-xs text-gray-400">None yet.</p>}
+            {(data.repeatViewers || []).map((r: any, i: number) => (
               <div key={i} className="flex items-center justify-between gap-2 py-1.5 border-t border-gray-100 text-xs">
                 <span className="min-w-0 truncate"><b>{r.customerName ? `${r.customerName}${r.customerPhone ? ` · ${r.customerPhone}` : ''}` : `Visitor #${String(r.vid).slice(-4).toUpperCase()}${r.city ? ` · ${r.city}` : ''}`}</b> viewed <b>{r.name}</b> {r.count} times</span>
                 <span className="shrink-0 flex items-center gap-2 text-gray-400">{when(r.last)}
@@ -1810,13 +1825,13 @@ function VisitorsSection() {
         </div>
       )}
 
-      {data && tab === 'searches' && (
+      {data && data._for === 'searches' && tab === 'searches' && (
         <div className="bg-white border-2 border-gray-100 rounded-2xl overflow-hidden">
           <div className="grid grid-cols-12 gap-2 px-4 py-2 bg-gray-50 text-[10px] font-black uppercase tracking-widest text-gray-500">
             <span className="col-span-6">What they searched for</span><span className="col-span-2 text-right">Times</span><span className="col-span-2 text-right">People</span><span className="col-span-2 text-right">Results</span>
           </div>
-          {data.searches.length === 0 && <p className="text-xs text-gray-400 p-4">No searches yet.</p>}
-          {data.searches.map((s: any) => (
+          {(data.searches || []).length === 0 && <p className="text-xs text-gray-400 p-4">No searches yet.</p>}
+          {(data.searches || []).map((s: any) => (
             <div key={s.query} className="grid grid-cols-12 gap-2 px-4 py-2 border-t border-gray-100 items-center">
               <span className="col-span-6 text-xs font-black text-gray-800 truncate">{s.query}</span>
               <span className="col-span-2 text-right text-sm font-black text-gray-800">{s.n}</span>
@@ -1828,11 +1843,11 @@ function VisitorsSection() {
         </div>
       )}
 
-      {data && tab === 'visitors' && (
+      {data && data._for === 'visitors' && tab === 'visitors' && (
         <div className="space-y-3">
           <label className="flex items-center gap-2 text-xs text-gray-600 font-bold cursor-pointer"><input type="checkbox" checked={onlyKnown} onChange={e => setOnlyKnown(e.target.checked)} className="accent-[#FA5600]" /> Only known customers (registered / logged in)</label>
-          {data.visitors.length === 0 && <p className="text-xs text-gray-400">No visitors in this period.</p>}
-          {data.visitors.map((v: any) => (
+          {(data.visitors || []).length === 0 && <p className="text-xs text-gray-400">No visitors in this period.</p>}
+          {(data.visitors || []).map((v: any) => (
             <div key={v.vid} className="bg-white border-2 border-gray-100 rounded-2xl">
               <button onClick={() => openTimeline(v.vid)} className="w-full text-left px-4 py-3 flex items-center justify-between gap-3">
                 <div className="min-w-0">
@@ -4471,6 +4486,7 @@ function InvoiceImportSection() {
                             onError={e => { const im = e.currentTarget; if (im.src !== c.url) im.src = c.url; else im.style.opacity = '0.2'; }} />
                           <div className="px-1.5 py-1 space-y-0.5">
                             <p className="text-[9px] font-black text-gray-700">{c.width && c.height ? `${c.width}×${c.height}` : 'size ?'}</p>
+                            {c.supplier && <span title={c.supplierBy === 'code' ? 'Matched by item number' : 'Matched by name only — please check it is the same product'} className={`inline-block text-[9px] font-black px-1.5 py-0.5 rounded-full ${c.supplierBy === 'code' ? 'bg-green-100 text-green-700' : 'bg-amber-100 text-amber-700'}`}>Supplier photo · free{c.supplierBy === 'code' ? '' : ' · check it'}</span>}
                             {c.aiMatch !== undefined && <span title={c.aiNote || ''} className={`inline-block text-[9px] font-black px-1.5 py-0.5 rounded-full ${c.aiMatch >= 75 ? 'bg-green-100 text-green-700' : c.aiMatch >= 50 ? 'bg-amber-100 text-amber-700' : 'bg-red-100 text-red-600'}`}>AI {c.aiMatch}%{c.aiClean === false ? ' · text/watermark' : ''}</span>}
                           </div>
                         </button>
