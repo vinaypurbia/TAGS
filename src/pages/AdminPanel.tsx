@@ -5224,6 +5224,219 @@ function ConnectedAccountsStatus() {
   );
 }
 
+// ── Animated "TAP TO ORDER" story (video) ──────────────────────────────────────────────────
+// Instagram's posting API cannot add a link sticker to a story, so a story posted by the system is never tappable. This makes a
+// short animated video of the same story card, with a pulsing "TAP TO ORDER" pill and arrows hopping down to the spot where the
+// link sticker goes. For a TAPPABLE story: download it, open it in the Instagram app and add the Link sticker there (link copied here).
+function drawOrderPrompt(ctx: CanvasRenderingContext2D, W: number, H: number, tMs: number, yPct: number, label: string) {
+  const s = tMs / 1000;
+  const hop = Math.abs(Math.sin(s * Math.PI * 1.6));
+  const pulse = 1 + 0.045 * Math.sin(s * Math.PI * 3.2);
+  const cx = W / 2, top = (H * yPct) / 100;
+  ctx.save();
+  ctx.font = `900 54px Inter, "Segoe UI", Arial, sans-serif`;
+  const tw = ctx.measureText(label).width;
+  const pw = tw + 130, ph = 108;
+  ctx.translate(cx, top + ph / 2); ctx.scale(pulse, pulse);
+  ctx.shadowColor = 'rgba(0,0,0,0.35)'; ctx.shadowBlur = 24; ctx.shadowOffsetY = 8;
+  storyRoundRect(ctx, -pw / 2, -ph / 2, pw, ph, ph / 2);
+  ctx.fillStyle = '#FA5600'; ctx.fill();
+  ctx.shadowColor = 'transparent';
+  ctx.lineWidth = 5; ctx.strokeStyle = '#FFFFFF'; ctx.stroke();
+  ctx.fillStyle = '#FFFFFF'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText(label, 0, 4);
+  ctx.restore();
+  // three chevrons pointing down, lighting up one after the other, hopping toward the link zone
+  for (let i = 0; i < 3; i++) {
+    const a = 0.3 + 0.7 * ((Math.sin(s * Math.PI * 2.4 - i * 1.0) + 1) / 2);
+    const y = top + ph + 34 + i * 46 + hop * 20;
+    ctx.save();
+    ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    ctx.globalAlpha = a;
+    ctx.beginPath(); ctx.moveTo(cx - 52, y); ctx.lineTo(cx, y + 36); ctx.lineTo(cx + 52, y);
+    ctx.strokeStyle = 'rgba(0,0,0,0.45)'; ctx.lineWidth = 24; ctx.stroke();
+    ctx.strokeStyle = '#FFFFFF'; ctx.lineWidth = 15; ctx.stroke();
+    ctx.restore();
+  }
+}
+
+// Records `seconds` of the story card + animated prompt. MP4 when the browser can (recent Chrome), otherwise WebM (converted afterwards).
+function recordAnimatedStory(base: HTMLCanvasElement, yPct: number, label: string, seconds: number, onPct: (n: number) => void): Promise<Blob> {
+  return new Promise((resolve, reject) => {
+    const W = STORY_W, H = STORY_H;
+    const c = document.createElement('canvas'); c.width = W; c.height = H;
+    const ctx = c.getContext('2d');
+    if (!ctx || typeof MediaRecorder === 'undefined' || !(c as any).captureStream) { reject(new Error('This browser cannot record video. Please use Chrome on a computer.')); return; }
+    const mime = ['video/mp4;codecs=avc1.42E01E', 'video/mp4', 'video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'].find(m => MediaRecorder.isTypeSupported(m));
+    if (!mime) { reject(new Error('This browser cannot record video. Please use Chrome on a computer.')); return; }
+    const rec = new MediaRecorder((c as any).captureStream(30), { mimeType: mime, videoBitsPerSecond: 6_000_000 });
+    const chunks: Blob[] = [];
+    rec.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
+    rec.onerror = () => reject(new Error('Recording failed. Please try again.'));
+    rec.onstop = () => resolve(new Blob(chunks, { type: mime.split(';')[0] }));
+    const t0 = performance.now(); const total = seconds * 1000;
+    const draw = () => { ctx.drawImage(base, 0, 0, W, H); drawOrderPrompt(ctx, W, H, performance.now() - t0, yPct, label); };
+    draw(); rec.start(250);
+    const iv = setInterval(() => {
+      const t = performance.now() - t0;
+      draw(); onPct(Math.min(99, Math.round((t / total) * 100)));
+      if (t >= total) { clearInterval(iv); setTimeout(() => rec.stop(), 150); }
+    }, 1000 / 30);
+  });
+}
+
+function AnimatedStoryPanel({ product, img, drawOpts, platforms, caption, guard, onShared }: {
+  product: any; img: HTMLImageElement | null; drawOpts: any; platforms: { instagram: boolean; facebook: boolean };
+  caption: string; guard: ShareGuard; onShared: OnShared;
+}) {
+  const [on, setOn] = useState(false);
+  const [label, setLabel] = useState('TAP TO ORDER');
+  const [yPct, setYPct] = useState(76);
+  const previewRef = useRef<HTMLCanvasElement>(null);
+  const optsRef = useRef(drawOpts); optsRef.current = drawOpts;
+  const [busy, setBusy] = useState('');
+  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [status, setStatus] = useState<Record<string, string>>({});
+  const optsKey = `${drawOpts.theme}|${drawOpts.name}|${drawOpts.description}|${drawOpts.price}|${drawOpts.origPrice}|${drawOpts.tag}|${drawOpts.cta}|${drawOpts.showPrice}|${drawOpts.showDiscount}|${JSON.stringify(drawOpts.effects || {})}`;
+  const productId = String(product._id);
+  const slug = String(product?.name || 'product').toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40);
+  const linkFor = (src: string) => `${window.location.origin}/products/${productId}?utm_source=${src}&utm_medium=story`;
+
+  // Live preview of the animation
+  useEffect(() => {
+    if (!on || !img) return;
+    const base = document.createElement('canvas'); drawStory(base, img, optsRef.current);
+    const pc = previewRef.current; if (!pc) return;
+    pc.width = 360; pc.height = 640;
+    const pctx = pc.getContext('2d'); if (!pctx) return;
+    const t0 = performance.now(); let raf = 0;
+    const k = 360 / STORY_W;
+    const tick = () => {
+      pctx.setTransform(1, 0, 0, 1, 0, 0); pctx.clearRect(0, 0, 360, 640);
+      pctx.setTransform(k, 0, 0, k, 0, 0);
+      pctx.drawImage(base, 0, 0, STORY_W, STORY_H);
+      drawOrderPrompt(pctx, STORY_W, STORY_H, performance.now() - t0, yPct, label || 'TAP TO ORDER');
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [on, img, optsKey, yPct, label]);
+
+  const makeBlob = async (): Promise<Blob> => {
+    if (!img) throw new Error('The product picture is not loaded yet.');
+    const base = document.createElement('canvas'); drawStory(base, img, optsRef.current);
+    return recordAnimatedStory(base, yPct, label || 'TAP TO ORDER', 7, n => setBusy(`Recording the animated story… ${n}% (keep this tab open)`));
+  };
+  const prepareMeta = async (url: string, report: (t: string) => void): Promise<string> => {
+    for (let i = 0; i < 45; i++) {
+      const d = await videoApi({ videoAction: 'prepare', videoUrl: url, kind: 'meta' });
+      if (d.error) throw new Error(d.error);
+      if (d.ready) return d.url as string;
+      report('Converting the video…'); await sleepMs(4000);
+    }
+    throw new Error('Converting the video is taking too long. Please try again.');
+  };
+  const saveBlob = (blob: Blob, name: string) => {
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+  };
+
+  const downloadMp4 = async () => {
+    setMsg(null); setBusy('Recording the animated story… (keep this tab open)');
+    try {
+      let out = await makeBlob();
+      if (!out.type.includes('mp4')) {                       // this browser made WebM: have Cloudinary make an MP4 (Instagram needs MP4)
+        setBusy('Uploading…');
+        const url = await uploadVideoFile(new File([out], `story-${slug}.webm`, { type: out.type }), () => {});
+        const mp4 = await prepareMeta(url, t => setBusy(t));
+        const r = await fetch(mp4); out = await r.blob();
+      }
+      saveBlob(out, `story-${slug}.mp4`);
+      try { await navigator.clipboard.writeText(linkFor('instagram')); } catch { /* clipboard may be blocked */ }
+      setMsg({ ok: true, text: 'Saved. The Instagram link is also copied. In the Instagram app: new story → choose this video → sticker → Link → paste. Place the sticker under the arrows.' });
+    } catch (e: any) { setMsg({ ok: false, text: e.message || 'Could not make the video.' }); }
+    finally { setBusy(''); }
+  };
+
+  const copyLink = async (src: 'instagram' | 'facebook') => {
+    try { await navigator.clipboard.writeText(linkFor(src)); setMsg({ ok: true, text: `${src === 'instagram' ? 'Instagram' : 'Facebook'} link copied: ${linkFor(src)}` }); }
+    catch { setMsg({ ok: false, text: `Copy this link: ${linkFor(src)}` }); }
+  };
+
+  const doPost = async () => {
+    const targets = ([['instagram_story', platforms.instagram], ['facebook_story', platforms.facebook]] as const).filter(([, v]) => v).map(([t]) => t);
+    if (targets.length === 0) { setMsg({ ok: false, text: 'Select Instagram and/or Facebook above first.' }); return; }
+    setMsg(null); setStatus({});
+    try {
+      const blob = await makeBlob();
+      setBusy('Uploading…');
+      const original = await uploadVideoFile(new File([blob], `story-${slug}.${blob.type.includes('mp4') ? 'mp4' : 'webm'}`, { type: blob.type }), () => {});
+      const url = await prepareMeta(original, t => setBusy(t));
+      for (const target of targets) {
+        const set = (t: string) => setStatus(prev => ({ ...prev, [target]: t }));
+        try {
+          set('Sending…');
+          const started = await videoApi({ videoAction: 'start', target, videoUrl: url, caption: igCaptionText(caption) });
+          let ready = false;
+          for (let i = 0; i < 70 && !ready; i++) {
+            await sleepMs(3000);
+            const st = await videoApi({ videoAction: 'status', target, containerId: started.containerId, videoId: started.videoId });
+            if (st.state === 'error') throw new Error(`Rejected: ${st.detail || 'unknown reason'}`);
+            if (st.state === 'ready') ready = true; else set('Processing…');
+          }
+          if (!ready) throw new Error('Still processing after 3½ minutes — check the app before trying again.');
+          if (target.startsWith('instagram')) { set('Publishing…'); await videoApi({ videoAction: 'publish', target, containerId: started.containerId }); }
+          set('Posted ✓'); onShared([productId], VIDEO_CHANNEL[target]);
+        } catch (e: any) { set(`Failed: ${e.message || 'error'}`); }
+      }
+    } catch (e: any) { setMsg({ ok: false, text: e.message || 'Could not make or send the video.' }); }
+    finally { setBusy(''); }
+  };
+
+  return (
+    <div className="border-2 border-orange-100 rounded-2xl p-4 space-y-3 bg-orange-50/30">
+      <label className="flex items-start gap-2 cursor-pointer">
+        <input type="checkbox" checked={on} onChange={e => setOn(e.target.checked)} className="mt-0.5 accent-[#FA5600]" />
+        <span className="text-xs text-gray-700"><b>Animated “tap to order” story (video)</b> — pulsing button + arrows hopping down to the link. <span className="text-gray-400">For a story customers can actually tap, download it and add the link sticker in the Instagram app (the posting API cannot add one).</span></span>
+      </label>
+      {on && (
+        <div className="flex flex-col sm:flex-row gap-4">
+          <div className="shrink-0 mx-auto sm:mx-0">
+            <canvas ref={previewRef} className="w-[170px] rounded-xl shadow border border-gray-200 bg-gray-100" style={{ aspectRatio: '9 / 16' }} />
+            <p className="text-[9px] text-gray-400 text-center mt-1">Live preview</p>
+          </div>
+          <div className="flex-1 min-w-0 space-y-2.5">
+            <div className="grid grid-cols-2 gap-2">
+              <label className="text-[10px] font-black uppercase tracking-widest text-gray-500">Button text
+                <input value={label} onChange={e => setLabel(e.target.value.toUpperCase().slice(0, 24))} className="mt-1 w-full border-2 border-gray-200 rounded-xl px-3 py-2 text-xs font-black focus:border-[#FA5600] outline-none bg-white" />
+              </label>
+              <label className="text-[10px] font-black uppercase tracking-widest text-gray-500">Position (up ↔ down)
+                <input type="range" min={55} max={86} value={yPct} onChange={e => setYPct(Number(e.target.value))} className="mt-3 w-full accent-[#FA5600]" />
+              </label>
+            </div>
+            <button onClick={downloadMp4} disabled={!!busy || !img}
+              className="w-full flex items-center justify-center gap-2 bg-gray-900 text-white font-black py-3 rounded-xl text-xs uppercase tracking-widest hover:bg-gray-700 disabled:opacity-50">
+              <Download className="w-4 h-4" /> Download animated story (MP4) + copy link
+            </button>
+            <div className="grid grid-cols-2 gap-2">
+              <button onClick={() => copyLink('instagram')} className="py-2 border-2 border-gray-200 rounded-xl text-[11px] font-black uppercase tracking-widest text-gray-600 hover:border-[#FA5600] hover:text-[#FA5600]">Copy Instagram link</button>
+              <button onClick={() => copyLink('facebook')} className="py-2 border-2 border-gray-200 rounded-xl text-[11px] font-black uppercase tracking-widest text-gray-600 hover:border-[#FA5600] hover:text-[#FA5600]">Copy Facebook link</button>
+            </div>
+            <button onClick={() => guard([productId], () => { doPost(); })} disabled={!!busy || !img}
+              className="w-full flex items-center justify-center gap-2 text-white font-black py-3 rounded-xl shadow-md text-xs uppercase tracking-widest bg-[#FA5600] hover:bg-[#E04A00] disabled:opacity-50">
+              <Send className="w-4 h-4" /> Post animated video story (not tappable)
+            </button>
+            <p className="text-[10px] text-gray-400">Posting from here puts the animated story on Instagram/Facebook automatically, but it cannot carry a tappable link. Use the download button for a tappable one.</p>
+            {busy && <p className="text-[11px] font-bold text-gray-600 bg-white rounded-lg px-3 py-2 animate-pulse">{busy}</p>}
+            {Object.entries(status).map(([k, v]) => <p key={k} className={`text-[11px] font-bold ${v.startsWith('Posted') ? 'text-green-600' : v.startsWith('Failed') ? 'text-red-500' : 'text-gray-500'}`}>{k === 'instagram_story' ? 'Instagram' : 'Facebook'}: {v}</p>)}
+            {msg && <p className={`text-[11px] font-bold rounded-lg px-3 py-2 ${msg.ok ? 'text-green-700 bg-green-50' : 'text-red-600 bg-red-50'}`}>{msg.text}</p>}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function StoryComposer({ product, imageUrl, price, origPrice, caption, description, guard, onShared }: {
   product: any; imageUrl: string; price: number; origPrice: number; caption: string; description: string;
   guard: ShareGuard; onShared: OnShared;
@@ -5457,6 +5670,8 @@ function StoryComposer({ product, imageUrl, price, origPrice, caption, descripti
           Instagram &amp; Facebook post automatically · WhatsApp has no posting API: on a phone pick “My status” in the share list; on desktop add the saved image from the Status tab
         </p>
       </div>
+
+      <AnimatedStoryPanel product={product} img={img} drawOpts={{ theme, name: product?.name || '', description: description || '', price, origPrice, tag, cta, showPrice, showDiscount, effects }} platforms={platforms} caption={caption} guard={guard} onShared={onShared} />
     </div>
   );
 }
