@@ -192,10 +192,25 @@ function FilterPill({ label, active, onClick }: { label: string; active: boolean
 }
 
 // ─── High-resolution picture finder ──────────────────────────────────────────
-interface HdCandidate { url: string; thumb?: string; width: number; height: number; title: string; source: string; page: string; aiMatch?: number; aiClean?: boolean; aiNote?: string; }
+interface HdCandidate { url: string; thumb?: string; width: number; height: number; title: string; source: string; page: string; aiMatch?: number; aiClean?: boolean; aiNote?: string; supplier?: string; supplierBy?: string; }
+
+// How many picture searches are left this month (so the free allowance is never a surprise)
+function SearchCredits() {
+  const [info, setInfo] = useState<any>(null);
+  useEffect(() => { fetch('/api/products?imageCredits=true').then(r => r.json()).then(setInfo).catch(() => {}); }, []);
+  if (!info || !info.configured) return null;
+  return (
+    <p className="text-[11px] font-bold text-gray-500 bg-gray-50 border border-gray-200 rounded-lg px-3 py-1.5">
+      Picture search: {info.provider === 'serpapi' ? 'SerpApi' : info.provider === 'serper' ? 'Serper' : info.provider}
+      {info.left !== null && info.left !== undefined ? ` · ${info.left}${info.total ? ` of ${info.total}` : ''} searches left this month` : ''}
+      {' '}· your supplier's photo is tried first and costs nothing; each Recheck uses one search.
+    </p>
+  );
+}
 
 // AI's verdict on a found picture: how sure it is that it shows THIS product, and whether it is a clean shop photo
 function AiBadge({ c }: { c: HdCandidate }) {
+  if (c.supplier) return <span title={c.supplierBy === 'code' ? 'Matched by item number' : 'Matched by name only — please check it is the same product'} className={`inline-block text-[9px] font-black px-1.5 py-0.5 rounded-full ${c.supplierBy === 'code' ? 'bg-green-100 text-green-700' : 'bg-amber-100 text-amber-700'}`}>Supplier photo · free{c.supplierBy === 'code' ? ' · item no. match' : ' · check it'}</span>;
   if (c.aiMatch === undefined) return null;
   const m = c.aiMatch;
   const cls = m >= 75 ? 'bg-green-100 text-green-700' : m >= 50 ? 'bg-amber-100 text-amber-700' : 'bg-red-100 text-red-600';
@@ -559,6 +574,7 @@ function HdImageModal({ product, onClose, onApplied }: { product: Product; onClo
           </div>
         ) : (<>
         <div className="p-4 border-b border-gray-100 space-y-2">
+          <SearchCredits />
           <div className="flex gap-2">
             <input value={query} onChange={e => setQuery(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') search(query); }}
               placeholder="Search words (e.g. brand + model)" className="flex-1 border-2 border-gray-200 rounded-xl px-3 py-2 text-sm font-bold focus:border-[#FA5600] outline-none" />
@@ -675,7 +691,7 @@ function BulkHdImageModal({ products, onClose, onApplied }: { products: Product[
         const best = options[0];
         const better = !!best && (!cur || Math.min(best.width || 0, best.height || 0) > Math.min(cur.w, cur.h) * 1.2 || !best.width);
         // ticked automatically only when the AI is fairly sure it is the right product; otherwise you decide
-        out.push({ product: p, cur, options, chosen: 0, picked: better && (best.aiMatch === undefined || best.aiMatch >= 60), attempt: 0, shown: options.map(o => o.url), note: options.length === 0 ? 'No high-resolution picture found' : undefined });
+        out.push({ product: p, cur, options, chosen: 0, picked: better && (best.supplier ? best.supplierBy === 'code' : (best.aiMatch === undefined || best.aiMatch >= 60)), attempt: 0, shown: options.map(o => o.url), note: options.length === 0 ? 'No high-resolution picture found' : undefined });
       } catch (e: any) {
         setError(e.message || 'Picture search failed'); setErrorCode(e.code || '');
         if (['QUOTA', 'NOT_CONFIGURED', 'BAD_KEY'].includes(e.code)) break;   // pointless to keep going
@@ -764,7 +780,7 @@ function BulkHdImageModal({ products, onClose, onApplied }: { products: Product[
                 <span>How do you want to find pictures?</span>
                 <select value={mode} onChange={e => setMode(e.target.value as 'free' | 'auto')} className="w-full border-2 border-gray-200 rounded-xl px-3 py-2 text-sm font-bold">
                   <option value="free">Free — I pick each picture myself (no search service, no cost)</option>
-                  <option value="auto">Automatic search (needs a paid/limited search key)</option>
+                  <option value="auto">Automatic search (works with a free search plan)</option>
                 </select>
               </label>
               {mode === 'free' && <p className="text-[11px] text-gray-500 bg-gray-50 rounded-xl p-2.5">For each product that needs a better picture, you open Google Images, copy the picture you like and paste it here. One click then saves it. Products that already have a large picture are skipped.</p>}
@@ -783,7 +799,8 @@ function BulkHdImageModal({ products, onClose, onApplied }: { products: Product[
                 </label>
               </div>
               <label className="flex items-center gap-2 text-xs text-gray-600 cursor-pointer"><input type="checkbox" checked={keepOld} onChange={e => setKeepOld(e.target.checked)} className="accent-[#FA5600]" /> Keep each old picture as an extra image</label>
-              {mode === 'auto' && <p className="text-[11px] text-gray-400">Each product uses one picture-search credit from your search provider (and each Recheck uses one more). The AI then checks every picture against the product and shows a match score — tick only the ones that are right. Products that already have a large enough picture are skipped without using a credit.</p>}
+                {mode === 'auto' && <SearchCredits />}
+              {mode === 'auto' && <p className="text-[11px] text-gray-400">Your supplier's own photo is tried first and costs nothing. If there is none, one picture-search credit from your search provider is used (and each Recheck uses one more; repeated searches are remembered and cost nothing). The AI then checks every picture against the product and shows a match score — tick only the ones that are right. Products that already have a large enough picture are skipped without using a credit.</p>}
             </>
           )}
 
@@ -1972,7 +1989,7 @@ function SupplierImagesModal({ products, onClose, onApplied }: {
 // fits it proposes a NEW category, which is created only if you approve it. Nothing is saved until you review and press Save.
 function AiOrganizeModal({ products, categories, onClose, onApplied }: {
   products: Product[]; categories: any[]; onClose: () => void;
-  onApplied: (updates: { id: string; category?: string; subcategory?: string; ageGroups?: string[]; name?: string }[], categoriesChanged: boolean, reviewed?: { ids: string[]; tasks: { category: boolean; age: boolean; name: boolean } }) => void;
+  onApplied: (updates: { id: string; category?: string; subcategory?: string; ageGroups?: string[]; name?: string }[], categoriesChanged: boolean, reviewed?: { groups: { ids: string[]; tasks: { category: boolean; age: boolean; name: boolean } }[] }) => void;
 }) {
   type NewCat = { category: string; subcategory: string; categoryIsNew: boolean };
   type Row = { category?: string; subcategory?: string; newCategory?: NewCat | null; ageGroups?: string[]; suggestedName?: string; nameSource?: string };
@@ -1987,17 +2004,27 @@ function AiOrganizeModal({ products, categories, onClose, onApplied }: {
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [approvedNew, setApprovedNew] = useState<Record<string, boolean>>({});
   const [progress, setProgress] = useState({ done: 0, total: 0 });
-  const [saveInfo, setSaveInfo] = useState({ ok: 0, failed: 0, created: [] as string[], checked: 0 });
+  const [saveInfo, setSaveInfo] = useState({ ok: 0, failed: 0, created: [] as string[], checked: 0, reviewed: 0 });
   const stopRef = useRef(false);
+  const ranRef = useRef<Record<string, { category: boolean; age: boolean; name: boolean }>>({});   // which checks were actually run on each product
 
   const mains = categories.filter((c: any) => !c.parentId);
   const subsOf = (name: string) => { const m = mains.find((c: any) => c.name === name); return m ? categories.filter((c: any) => c.parentId === String(m._id)) : []; };
 
-  // Reviewed earlier = noted by this tool for every task being run now (category and/or age)
-  const alreadyChecked = (p: Product) => !!p.aiOrganizedAt && (!doCategory || !!p.aiOrganizedTasks?.category) && (!doAge || !!p.aiOrganizedTasks?.age) && (!doName || !!p.aiOrganizedTasks?.name);
+  // Each product only gets the checks it has NOT had yet. A product noted for categories + age groups but never for names is
+  // skipped for the first two and only checked for the name (so ticking a new option never restarts the whole catalogue).
+  const taskDone = (p: Product, t: 'category' | 'age' | 'name') => !!p.aiOrganizedAt && !!p.aiOrganizedTasks?.[t];
+  const missingFor = (p: Product) => ({
+    category: doCategory && !(skipChecked && taskDone(p, 'category')),
+    age: doAge && !(skipChecked && taskDone(p, 'age')),
+    name: doName && !!getImg(p) && !(skipChecked && taskDone(p, 'name')),   // a name can only be read from a picture
+  });
+  const needsCheck = (p: Product) => { const m = missingFor(p); return m.category || m.age || m.name; };
   const baseList = products.filter(p => p.name?.trim() && (!(doName && !doCategory && !doAge) || !!getImg(p)) && (!onlyTodo || (doAge && !(p.ageGroups?.length)) || (doCategory && !(p.category || '').trim())));
-  const checkedEarlier = baseList.filter(alreadyChecked).length;
-  const list = skipChecked ? baseList.filter(p => !alreadyChecked(p)) : baseList;
+  const list = skipChecked ? baseList.filter(needsCheck) : baseList;
+  const checkedEarlier = baseList.length - baseList.filter(needsCheck).length;                     // fully done for everything ticked
+  const partialCount = list.filter(p => (doCategory && taskDone(p, 'category')) || (doAge && taskDone(p, 'age')) || (doName && taskDone(p, 'name'))).length;
+  const notedCat = baseList.filter(p => taskDone(p, 'category')).length, notedAge = baseList.filter(p => taskDone(p, 'age')).length, notedName = baseList.filter(p => taskDone(p, 'name')).length;
   const newKey = (n: NewCat) => `${n.category}||${n.subcategory}`;
 
   // What would change for a product, given what the AI answered (an empty/unsure AI answer never wipes existing data)
@@ -2019,28 +2046,35 @@ function AiOrganizeModal({ products, categories, onClose, onApplied }: {
   const run = async () => {
     stopRef.current = false; setPhase('running');
     const todo = list.filter(p => results[p._id] === undefined);
+    // Products that still need the same checks are batched together
+    const groups = new Map<string, { tasks: { category: boolean; age: boolean; name: boolean }; items: Product[] }>();
+    todo.forEach(p => { const t = missingFor(p); const key = `${+t.category}${+t.age}${+t.name}`; if (!groups.has(key)) groups.set(key, { tasks: t, items: [] }); groups.get(key)!.items.push(p); });
     setProgress({ done: 0, total: todo.length });
-    const acc = { ...results }; const errs: Record<string, string> = {};
-    for (let i = 0; i < todo.length; i += 8) {
-      if (stopRef.current) break;
-      const chunk = todo.slice(i, i + 8);
-      try {
-        const res = await fetch('/api/products?classifyProducts=true', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ items: chunk.map(p => ({ id: p._id, name: p.name, category: p.category || '', subcategory: p.subcategory || '', imageUrl: getImg(p) || '' })), tasks: { category: doCategory, age: doAge, name: doName } }),
-        });
-        const text = await res.text();
-        let data: any; try { data = JSON.parse(text); } catch { throw new Error('The server took too long or sent an error. Please try again.'); }
-        if (!res.ok || !data.success) throw new Error(data.error || `Server error (${res.status})`);
-        chunk.forEach(p => { const d = data.results?.[p._id]; if (d) acc[p._id] = d; else errs[p._id] = 'The AI returned nothing for this product'; });
-      } catch (e: any) {
-        const msg = e?.message || 'Network error';
-        chunk.forEach(p => { errs[p._id] = msg; });
-        if (/limit|quota/i.test(msg)) stopRef.current = true; // free AI limit hit — stop instead of failing every batch
+    const acc = { ...results }; const errs: Record<string, string> = {}; let done = 0;
+    for (const g of Array.from(groups.values())) {
+      for (let i = 0; i < g.items.length; i += 8) {
+        if (stopRef.current) break;
+        const chunk = g.items.slice(i, i + 8);
+        try {
+          const res = await fetch('/api/products?classifyProducts=true', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ items: chunk.map(p => ({ id: p._id, name: p.name, category: p.category || '', subcategory: p.subcategory || '', imageUrl: getImg(p) || '' })), tasks: g.tasks }),
+          });
+          const text = await res.text();
+          let data: any; try { data = JSON.parse(text); } catch { throw new Error('The server took too long or sent an error. Please try again.'); }
+          if (!res.ok || !data.success) throw new Error(data.error || `Server error (${res.status})`);
+          chunk.forEach(p => { const d = data.results?.[p._id]; if (d) { acc[p._id] = d; ranRef.current[p._id] = g.tasks; } else errs[p._id] = 'The AI returned nothing for this product'; });
+        } catch (e: any) {
+          const msg = e?.message || 'Network error';
+          chunk.forEach(p => { errs[p._id] = msg; });
+          if (/limit|quota/i.test(msg)) stopRef.current = true; // free AI limit hit — stop instead of failing every batch
+        }
+        done += chunk.length;
+        setResults({ ...acc }); setErrors({ ...errs });
+        setProgress({ done: Math.min(done, todo.length), total: todo.length });
+        if (done < todo.length && !stopRef.current) await new Promise(r => setTimeout(r, 3000));
       }
-      setResults({ ...acc }); setErrors({ ...errs });
-      setProgress({ done: Math.min(i + 8, todo.length), total: todo.length });
-      if (i + 8 < todo.length && !stopRef.current) await new Promise(r => setTimeout(r, 3000));
+      if (stopRef.current) break;
     }
     // pre-tick everything that would change
     const ids = new Set<string>();
@@ -2076,22 +2110,32 @@ function AiOrganizeModal({ products, categories, onClose, onApplied }: {
         if (!res.ok || !data.success) throw new Error(data.error || 'failed');
         ok += chunk.length; (data.created || []).forEach((c: string) => { if (!created.includes(c)) created.push(c); });
       } catch { failed += chunk.length; chunk.forEach(u => failedIds.add(u.id)); }
-      setSaveInfo({ ok, failed, created, checked: 0 });
+      setSaveInfo({ ok, failed, created, checked: 0, reviewed: 0 });
     }
-    // Put a "checked by AI" note on every product that was reviewed (changed, left as it is, or already correct), except any that failed to save
-    const tasks = { category: doCategory, age: doAge, name: doName };
-    const reviewedIds = list.filter(p => results[p._id] && !failedIds.has(p._id)).map(p => p._id);
-    let checked = 0;
-    for (let i = 0; i < reviewedIds.length; i += 400) {
-      const chunk = reviewedIds.slice(i, i + 400);
-      try {
-        const res = await fetch('/api/products?applyClassification=true', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ updates: [], reviewedIds: chunk, tasks }) });
-        const data = await res.json().catch(() => ({}));
-        if (res.ok && data.success) checked += chunk.length;
-      } catch { /* the changes themselves are saved; only the note is missing */ }
+    // Put a "checked by AI" note on every reviewed product (changed, left as it is, or already correct), for exactly the checks that were run on it
+    const byKey = new Map<string, { ids: string[]; tasks: { category: boolean; age: boolean; name: boolean } }>();
+    list.filter(p => results[p._id] && !failedIds.has(p._id)).forEach(p => {
+      const t = ranRef.current[p._id] || { category: doCategory, age: doAge, name: doName };
+      const key = `${+t.category}${+t.age}${+t.name}`;
+      if (!byKey.has(key)) byKey.set(key, { ids: [], tasks: t });
+      byKey.get(key)!.ids.push(p._id);
+    });
+    let checked = 0, reviewedTotal = 0; const notedGroups: { ids: string[]; tasks: { category: boolean; age: boolean; name: boolean } }[] = [];
+    for (const g of Array.from(byKey.values())) {
+      reviewedTotal += g.ids.length;
+      const okIds: string[] = [];
+      for (let i = 0; i < g.ids.length; i += 400) {
+        const chunk = g.ids.slice(i, i + 400);
+        try {
+          const res = await fetch('/api/products?applyClassification=true', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ updates: [], reviewedIds: chunk, tasks: g.tasks }) });
+          const data = await res.json().catch(() => ({}));
+          if (res.ok && data.success) { checked += chunk.length; okIds.push(...chunk); }
+        } catch { /* the changes themselves are saved; only the note is missing */ }
+      }
+      if (okIds.length) notedGroups.push({ ids: okIds, tasks: g.tasks });
     }
-    onApplied(updates.map(u => ({ id: u.id, category: u.category, subcategory: u.subcategory, ageGroups: u.ageGroups, name: u.name })), created.length > 0, { ids: reviewedIds.slice(0, checked), tasks });
-    setSaveInfo({ ok, failed, created, checked });
+    onApplied(updates.map(u => ({ id: u.id, category: u.category, subcategory: u.subcategory, ageGroups: u.ageGroups, name: u.name })), created.length > 0, { groups: notedGroups });
+    setSaveInfo({ ok, failed, created, checked, reviewed: reviewedTotal });
     setPhase('done');
   };
 
@@ -2115,7 +2159,8 @@ function AiOrganizeModal({ products, categories, onClose, onApplied }: {
           {phase === 'setup' && (
             <>
               <div className="bg-orange-50 border border-orange-200 rounded-xl p-3 text-xs text-gray-700">
-                <p className="font-black">{list.length} product{list.length === 1 ? '' : 's'} will be checked{checkedEarlier > 0 && skipChecked ? ` · ${checkedEarlier} already checked earlier (skipped)` : ''}</p>
+                <p className="font-black">{list.length} product{list.length === 1 ? '' : 's'} will be checked{skipChecked && checkedEarlier > 0 ? ` · ${checkedEarlier} fully checked earlier (skipped)` : ''}{skipChecked && partialCount > 0 ? ` · ${partialCount} only need the check(s) they are missing` : ''}</p>
+                <p className="mt-1 text-[11px] text-gray-500 font-bold">Notes from earlier runs — categories: {notedCat} · age groups: {notedAge} · names: {notedName} (of {baseList.length} products){notedCat + notedAge + notedName === 0 ? '. None yet: a note is saved only when you press the Save button at the end of a run. Closing or Discard saves nothing.' : ''}</p>
                 {products.length === 0 && <p className="mt-1 text-red-600 font-bold">The product list is still loading. Wait until the products appear on the page, then close this and open it again.</p>}
                 <p className="mt-1 text-gray-500">This is the list currently shown on the page. To check only one category or search result, close this, set the filter, and open this again. To check everything, reset all filters first.</p>
               </div>
@@ -2240,6 +2285,7 @@ function AiOrganizeModal({ products, categories, onClose, onApplied }: {
               <p className="text-sm font-black text-gray-800">{saveInfo.ok} product{saveInfo.ok === 1 ? '' : 's'} updated</p>
               {saveInfo.created.length > 0 && <p className="text-xs text-gray-500 mt-1 font-bold">Created: {saveInfo.created.join(', ')}</p>}
               <p className="text-xs text-gray-500 mt-1 font-bold">{saveInfo.checked} product{saveInfo.checked === 1 ? '' : 's'} noted as checked — they will be skipped next time.</p>
+              {saveInfo.reviewed > saveInfo.checked && <p className="text-xs text-red-600 mt-1 font-bold">{saveInfo.reviewed - saveInfo.checked} could not be noted as checked, so they would be checked again. This usually means api/products.js on your site is not the latest version yet — upload it and redeploy.</p>}
               {saveInfo.failed > 0 && <p className="text-xs text-red-500 mt-1">{saveInfo.failed} could not be saved — run the check again for those.</p>}
             </div>
           )}
@@ -2719,12 +2765,14 @@ export function ProductManagerEmbed() {
             onClose={() => setShowAiOrg(false)}
             onApplied={(updates, categoriesChanged, reviewed) => {
               const m = new Map(updates.map(u => [u.id, u]));
-              const noted = new Set(reviewed?.ids || []);
+              const notedTasks = new Map<string, { category: boolean; age: boolean; name: boolean }>();
+              (reviewed?.groups || []).forEach(g => g.ids.forEach(id => notedTasks.set(id, g.tasks)));
               setAllProducts(prev => prev.map(p => {
                 const u = m.get(p._id);
                 let np: Product = p;
                 if (u) np = { ...np, ...(u.category !== undefined ? { category: u.category, subcategory: u.subcategory || '' } : {}), ...(u.ageGroups !== undefined ? { ageGroups: u.ageGroups } : {}), ...(u.name ? { name: u.name } : {}) };
-                if (noted.has(p._id) && reviewed) np = { ...np, aiOrganizedAt: new Date().toISOString(), aiOrganizedTasks: { ...(np.aiOrganizedTasks || {}), ...(reviewed.tasks.category ? { category: true } : {}), ...(reviewed.tasks.age ? { age: true } : {}), ...(reviewed.tasks.name ? { name: true } : {}) } };
+                const nt = notedTasks.get(p._id);
+                if (nt) np = { ...np, aiOrganizedAt: new Date().toISOString(), aiOrganizedTasks: { ...(np.aiOrganizedTasks || {}), ...(nt.category ? { category: true } : {}), ...(nt.age ? { age: true } : {}), ...(nt.name ? { name: true } : {}) } };
                 return np;
               }));
               if (categoriesChanged) fetch('/api/categories').then(r => r.json()).then(c => setCategories(Array.isArray(c) ? c : [])).catch(() => {});
