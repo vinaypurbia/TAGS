@@ -1,6 +1,102 @@
 import React, { useState, useEffect } from 'react';
 import { Package, AlertTriangle, CheckCircle, XCircle, Search, ChevronDown, ChevronUp, Save, Plus, Minus } from 'lucide-react';
 
+// ── The bill behind a stock-history entry (purchase order or sale), opened in a window ──────────
+const inr = (n: number) => '₹' + (Number(n) || 0).toLocaleString('en-IN', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
+const looksLikeBill = (reason: string) => /\bPO-\d{4}-\d+|\bSALE-\d+|\bTAGSORD-|\border\b|\bsale\b/i.test(reason || '');
+
+function BillModal({ reason, productId, productName, onClose }: { reason: string; productId: string; productName: string; onClose: () => void }) {
+  const [state, setState] = useState<{ loading: boolean; error: string; bill: any | null }>({ loading: true, error: '', bill: null });
+  useEffect(() => {
+    let cancel = false;
+    fetch(`/api/inventory?action=bill&reason=${encodeURIComponent(reason)}`)
+      .then(r => r.json())
+      .then(d => { if (!cancel) setState({ loading: false, error: d.found ? '' : (d.message || 'Bill not found.'), bill: d.found ? d : null }); })
+      .catch(() => { if (!cancel) setState({ loading: false, error: 'Could not load the bill. Please try again.', bill: null }); });
+    return () => { cancel = true; };
+  }, [reason]);
+
+  const b = state.bill;
+  const isPurchase = b?.kind === 'purchase';
+  const phoneDigits = String(b?.party?.contact || '').replace(/[^0-9]/g, '');
+  const waNumber = phoneDigits.length === 10 ? `91${phoneDigits}` : phoneDigits;
+  const dateText = b?.date ? new Date(b.date).toLocaleString('en-IN', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : '';
+
+  return (
+    <div className="fixed inset-0 z-[100] bg-black/60 flex items-center justify-center p-3" onClick={onClose}>
+      <div className="bg-white rounded-2xl shadow-2xl w-full max-w-xl max-h-[92vh] flex flex-col" onClick={e => e.stopPropagation()}>
+        <div className="p-4 border-b border-gray-100 flex items-start justify-between gap-3">
+          <div className="min-w-0">
+            <p className="text-[10px] font-black uppercase tracking-widest text-gray-400">{b ? (isPurchase ? 'Purchase order' : 'Sale bill') : 'Bill'}</p>
+            <p className="text-lg font-black text-gray-900 truncate">{b?.number || (state.loading ? 'Loading…' : 'Not found')}</p>
+            {b && <p className="text-[11px] text-gray-500 font-bold">{dateText}{b.status ? ` · ${b.status}` : ''}</p>}
+          </div>
+          <button onClick={onClose} className="text-gray-400 hover:text-gray-700 text-xl leading-none">✕</button>
+        </div>
+
+        <div className="p-4 overflow-y-auto flex-1 space-y-3">
+          <p className="text-[11px] text-gray-400">From the stock entry: <span className="font-bold text-gray-600">“{reason}”</span></p>
+          {state.loading && <p className="text-sm font-bold text-gray-400 animate-pulse py-8 text-center">Loading the bill…</p>}
+          {state.error && <p className="text-sm font-bold text-amber-700 bg-amber-50 border border-amber-200 rounded-xl p-4">{state.error}</p>}
+
+          {b && (
+            <>
+              <div className={`rounded-xl p-3 border-2 ${isPurchase ? 'border-blue-100 bg-blue-50/50' : 'border-green-100 bg-green-50/50'}`}>
+                <p className="text-[10px] font-black uppercase tracking-widest text-gray-500">{b.party.role}</p>
+                <p className="text-base font-black text-gray-900">{b.party.name || '— name not recorded —'}</p>
+                {b.party.contact && (
+                  <p className="text-xs font-bold text-gray-600 mt-0.5 flex flex-wrap gap-x-3 gap-y-1">
+                    <a href={`tel:${phoneDigits}`} className="hover:text-[#FA5600]">📞 {b.party.contact}</a>
+                    {phoneDigits.length >= 10 && <a href={`https://wa.me/${waNumber}`} target="_blank" rel="noreferrer" className="text-green-600">WhatsApp</a>}
+                  </p>
+                )}
+                {b.party.email && <p className="text-xs text-gray-500">{b.party.email}</p>}
+                {b.party.address && <p className="text-xs text-gray-500 mt-0.5">{b.party.address}</p>}
+              </div>
+
+              <div className="border border-gray-200 rounded-xl overflow-hidden">
+                <div className="grid grid-cols-12 gap-2 px-3 py-2 bg-gray-50 text-[10px] font-black uppercase tracking-widest text-gray-500">
+                  <span className="col-span-6">Item</span><span className="col-span-2 text-right">Qty</span><span className="col-span-2 text-right">{isPurchase ? 'Cost' : 'Price'}</span><span className="col-span-2 text-right">Total</span>
+                </div>
+                {b.items.map((it: any, i: number) => {
+                  const mine = (it.productId && it.productId === productId) || (!it.productId && it.name === productName);
+                  return (
+                    <div key={i} className={`grid grid-cols-12 gap-2 px-3 py-2 border-t border-gray-100 items-center text-xs ${mine ? 'bg-orange-50' : ''}`}>
+                      <span className={`col-span-6 font-bold truncate ${mine ? 'text-[#FA5600]' : 'text-gray-800'}`} title={it.name}>{it.name}{mine ? '  ◀ this item' : ''}</span>
+                      <span className="col-span-2 text-right font-black text-gray-800">{it.qty}</span>
+                      <span className="col-span-2 text-right text-gray-500">{inr(it.price)}</span>
+                      <span className="col-span-2 text-right font-black text-gray-800">{inr(it.total)}</span>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="text-xs space-y-1 bg-gray-50 rounded-xl p-3">
+                <div className="flex justify-between"><span className="text-gray-500 font-bold">Items total</span><span className="font-black">{inr(b.totals.itemsTotal)}</span></div>
+                {isPurchase && b.totals.transport > 0 && <div className="flex justify-between"><span className="text-gray-500 font-bold">Transport{b.transportPaymentMode ? ` (${b.transportPaymentMode})` : ''}</span><span className="font-black">{inr(b.totals.transport)}</span></div>}
+                {!isPurchase && b.totals.discount > 0 && <div className="flex justify-between"><span className="text-gray-500 font-bold">Discount</span><span className="font-black text-red-500">−{inr(b.totals.discount)}</span></div>}
+                {!isPurchase && b.totals.tax > 0 && <div className="flex justify-between"><span className="text-gray-500 font-bold">Tax</span><span className="font-black">{inr(b.totals.tax)}</span></div>}
+                <div className="flex justify-between text-sm border-t border-gray-200 pt-1.5"><span className="font-black">Bill total</span><span className="font-black text-[#FA5600]">{inr(b.totals.total)}</span></div>
+                {isPurchase && (
+                  <>
+                    <div className="flex justify-between"><span className="text-gray-500 font-bold">Paid</span><span className="font-black text-green-600">{inr(b.totals.paid)}</span></div>
+                    <div className="flex justify-between"><span className="text-gray-500 font-bold">Balance due</span><span className={`font-black ${b.totals.due > 0 ? 'text-red-500' : 'text-gray-500'}`}>{inr(b.totals.due)}</span></div>
+                  </>
+                )}
+                {!isPurchase && b.payment?.mode && (
+                  <div className="flex justify-between"><span className="text-gray-500 font-bold">Payment</span><span className="font-black uppercase">{b.payment.mode}{b.payment.mode === 'mixed' ? ` (cash ${inr(b.payment.mixedCash)} + ${b.payment.mixedOtherMode} ${inr(b.payment.mixedOther)})` : ''}</span></div>
+                )}
+              </div>
+              {b.notes && <p className="text-xs text-gray-500 bg-gray-50 rounded-xl p-3"><b>Notes:</b> {b.notes}</p>}
+            </>
+          )}
+        </div>
+        <div className="p-3 border-t border-gray-100"><button onClick={onClose} className="w-full py-2.5 bg-gray-100 text-gray-600 font-black text-xs uppercase tracking-widest rounded-xl hover:bg-gray-200">Close</button></div>
+      </div>
+    </div>
+  );
+}
+
 interface StockData {
   sku: string;
   currentStock: number;
@@ -37,6 +133,8 @@ export function InventoryEmbed() {
   const [searchQuery, setSearchQuery] = useState('');
   const [filter, setFilter] = useState<FilterType>('all');
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [billView, setBillView] = useState<{ reason: string; productId: string; productName: string } | null>(null);   // stock entry whose bill is open
+  const [showAllHistory, setShowAllHistory] = useState<Set<string>>(new Set());
   const [editData, setEditData] = useState<Record<string, Partial<StockData>>>({});
   const [saving, setSaving] = useState<string | null>(null);
   const [saved, setSaved] = useState<string | null>(null);
@@ -983,14 +1081,25 @@ export function InventoryEmbed() {
                         {/* Adjustment Log */}
                         {product.stock.adjustmentLog && product.stock.adjustmentLog.length > 0 && (
                           <div className="border-t border-gray-100 pt-4">
-                            <p className="text-xs font-black uppercase tracking-widest text-gray-500 mb-2">Recent Adjustments</p>
-                            <div className="space-y-1 max-h-32 overflow-y-auto">
-                              {[...product.stock.adjustmentLog].reverse().slice(0, 10).map((log, i) => (
+                            <div className="flex items-center justify-between mb-2">
+                              <p className="text-xs font-black uppercase tracking-widest text-gray-500">{showAllHistory.has(product._id) ? 'All Stock Entries' : 'Recent Adjustments'} <span className="normal-case font-bold text-gray-400">· tap a purchase or sale to open its bill</span></p>
+                              {product.stock.adjustmentLog.length > 10 && (
+                                <button onClick={() => setShowAllHistory(prev => { const n = new Set(prev); if (n.has(product._id)) n.delete(product._id); else n.add(product._id); return n; })}
+                                  className="text-[10px] font-black uppercase tracking-widest text-[#FA5600] hover:underline">{showAllHistory.has(product._id) ? 'Show recent only' : `Show all ${product.stock.adjustmentLog.length}`}</button>
+                              )}
+                            </div>
+                            <div className="space-y-1 max-h-60 overflow-y-auto">
+                              {(showAllHistory.has(product._id) ? [...product.stock.adjustmentLog].reverse() : [...product.stock.adjustmentLog].reverse().slice(0, 10)).map((log, i) => (
                                 <div key={i} className="flex justify-between items-center text-xs px-3 py-1.5 bg-gray-50 rounded-lg group">
                                   <span className={`font-black shrink-0 ${log.adjustment > 0 ? 'text-green-600' : 'text-red-500'}`}>
                                     {log.adjustment > 0 ? '+' : ''}{log.adjustment} {product.stock.unit}
                                   </span>
-                                  <span className="text-gray-500 flex-1 mx-3 truncate">{log.reason}</span>
+                                  {looksLikeBill(log.reason) ? (
+                                    <button onClick={() => setBillView({ reason: log.reason, productId: product._id, productName: product.name })} title="Open the bill"
+                                      className="text-[#FA5600] hover:underline font-bold flex-1 mx-3 truncate text-left">📄 {log.reason}</button>
+                                  ) : (
+                                    <span className="text-gray-500 flex-1 mx-3 truncate">{log.reason}</span>
+                                  )}
                                   <span className="text-gray-400 shrink-0 mr-2">{new Date(log.date).toLocaleDateString('en-IN')}</span>
                                   <button
                                     onClick={() => handleDeleteAdjustment(product, i)}
@@ -1091,6 +1200,7 @@ export function InventoryEmbed() {
           </div>
         </div>
       )}
+      {billView && <BillModal reason={billView.reason} productId={billView.productId} productName={billView.productName} onClose={() => setBillView(null)} />}
     </div>
   );
 }
