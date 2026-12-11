@@ -57,6 +57,56 @@ export default async function handler(req, res) {
     if (req.method === 'GET') {
       const { action } = req.query;
 
+      // ── BILL BEHIND A STOCK HISTORY ENTRY ─────────────────────────────────────────────────
+      // GET /api/inventory?action=bill&reason=<the entry's text>
+      // The stock history only stores a text like "Sale SALE-123456" or "PO Edit — PO-2026-022 (…)" — this finds the purchase order
+      // or sale (including WhatsApp/online orders, whose sale record carries the order id) it names, and returns it in one simple shape.
+      if (action === 'bill') {
+        const text = String(req.query.reason || req.query.ref || '').slice(0, 300);
+        const pick = re => (text.match(re) || [])[0] || '';
+        const poRef = pick(/\bPO-\d{4}-\d{2,}\b/i).toUpperCase();
+        const saleRef = pick(/\bSALE-\d{3,}\b/i).toUpperCase();
+        const ordRef = pick(/\bTAGSORD-[A-Za-z0-9]+\b/i);
+        const money = n => Math.round((Number(n) || 0) * 100) / 100;
+        const qtyOf = i => Number(i.quantityReceived ?? i.quantity ?? i.qty) || 0;
+
+        // 1) purchase order
+        if (poRef) {
+          const po = await db.collection('purchaseOrders').findOne({ poNumber: poRef });
+          if (!po) return res.status(200).json({ found: false, ref: poRef, message: `Purchase order ${poRef} was not found (it may have been deleted).` });
+          const lines = (Array.isArray(po.receivedItems) && po.receivedItems.length ? po.receivedItems : (po.items || []));
+          const items = lines.map(i => ({ productId: String(i.productId || ''), name: i.productName || i.name || '', sku: i.sku || '', qty: qtyOf(i), price: money(i.costPrice), total: money(qtyOf(i) * (Number(i.costPrice) || 0)) }));
+          const itemsTotal = money(items.reduce((t, i) => t + i.total, 0));
+          const total = money(po.totalAmount ?? itemsTotal);
+          return res.status(200).json({ found: true, kind: 'purchase', number: po.poNumber, status: po.status || '', date: po.receivedDate || po.createdAt || null, orderedOn: po.createdAt || null,
+            party: { role: 'Bought from (supplier)', name: po.supplier?.name || '', contact: po.supplier?.contact || po.supplier?.phone || '', email: po.supplier?.email || '', address: po.supplier?.address || '' },
+            items, totals: { itemsTotal, transport: money(po.transportCost), total, paid: money(po.paidAmount), due: money(po.dueAmount ?? (total - (Number(po.paidAmount) || 0))) },
+            transportPaymentMode: po.transportPaymentMode || '', notes: po.notes || '' });
+        }
+
+        // 2) sale (counter sale, WhatsApp sale or a delivered online order — the sale record uses the order id as its number)
+        const saleKeys = [saleRef, ordRef].filter(Boolean);
+        let sale = null;
+        if (saleKeys.length) sale = await db.collection('sales').findOne({ $or: saleKeys.flatMap(k => [{ saleNumber: k }, { orderId: k }]) });
+        if (!sale && !saleKeys.length) {
+          // "Order delivered — <id>" style entries: try the words of the text as an order id
+          const words = Array.from(new Set(text.split(/[\s()—–:,]+/).filter(w => w.length >= 6 && /[0-9]/.test(w)))).slice(0, 6);
+          for (const w of words) {
+            sale = await db.collection('sales').findOne({ $or: [{ saleNumber: w }, { orderId: w }] });
+            if (sale) break;
+          }
+        }
+        if (!sale && !saleKeys.length && !/\b(order|sale)\b/i.test(text)) return res.status(200).json({ found: false, message: 'This entry is not linked to a bill (for example a manual stock correction).' });
+        if (!sale) return res.status(200).json({ found: false, ref: saleKeys[0] || '', message: `${saleKeys[0] ? `Bill ${saleKeys[0]}` : 'The bill for this entry'} was not found (it may have been deleted).` });
+        const order = sale.orderId ? await db.collection('orders').findOne({ orderId: sale.orderId }) : null;
+        const items = (sale.items || []).map(i => ({ productId: String(i.productId || ''), name: i.productName || i.name || '', sku: '', qty: qtyOf(i), price: money(i.price), total: money(i.totalPrice ?? qtyOf(i) * (Number(i.price) || 0)) }));
+        return res.status(200).json({ found: true, kind: 'sale', number: sale.saleNumber || sale.orderId || '', status: sale.status || '', date: sale.date || sale.createdAt || null, orderedOn: null,
+          party: { role: 'Sold to (customer)', name: sale.customerName || order?.customerName || 'Walk-in customer', contact: sale.customerPhone || order?.customerPhone || '', email: order?.customerEmail || '', address: sale.customerAddress || order?.deliveryAddress || '' },
+          items, totals: { itemsTotal: money(sale.subtotal ?? items.reduce((t, i) => t + i.total, 0)), discount: money(sale.discountAmount), tax: money(sale.taxAmount), total: money(sale.totalAmount) },
+          payment: { mode: sale.paymentMode || order?.paymentMode || order?.paymentMethod || '', mixedCash: money(sale.mixedCashAmount), mixedOther: money(sale.mixedOtherAmount), mixedOtherMode: sale.mixedOtherMode || '' },
+          notes: sale.notes || '' });
+      }
+
       // ── BACKFILL DELIVERED ORDERS ─────────────────────────────────────────
       if (action === 'backfillDelivered') {
         const ordersCol = db.collection('orders');
