@@ -57,6 +57,27 @@ export default async function handler(req, res) {
     if (req.method === 'GET') {
       const { action } = req.query;
 
+      // ── FULL STOCK HISTORY OF ONE ITEM ────────────────────────────────────────────────────
+      // GET /api/inventory?action=stockHistory&productId=<id>
+      // The item's own history (adjustmentLog) holds sales, edits and manual changes, but NOT the stock that arrived when a purchase order
+      // was received: that is saved only as a stock movement. This joins the two, newest first, so purchases appear too and each purchase
+      // knows which purchase order (billId) it came from.
+      if (action === 'stockHistory') {
+        const pid = String(req.query.productId || '');
+        if (!pid) return res.status(400).json({ error: 'productId is required' });
+        const inv = await db.collection('inventory').findOne({ productId: pid }, { projection: { adjustmentLog: 1 } });
+        const log = (inv?.adjustmentLog || []).map((e, idx) => ({ ...e, source: 'log', logIndex: idx }));
+        const moves = await db.collection('stockMovements').find({ productId: pid, reason: { $in: ['purchase_order', 'shortage_resolution'] } }).sort({ createdAt: -1 }).limit(400).toArray();
+        const purchases = moves.map(m => ({
+          adjustment: m.type === 'out' ? -(Number(m.quantity) || 0) : (Number(m.quantity) || 0),
+          reason: m.note || (m.reason === 'shortage_resolution' ? 'Missing stock received' : 'Received from purchase order'),
+          date: m.createdAt || null, stockAfter: m.balanceAfter ?? null, source: 'purchase', billKind: 'po', billId: String(m.referenceId || ''),
+        }));
+        const time = e => { const t = e.date ? new Date(e.date).getTime() : 0; return Number.isFinite(t) ? t : 0; };
+        const entries = [...log, ...purchases].sort((a, b) => time(b) - time(a)).slice(0, 500);
+        return res.status(200).json({ entries, total: log.length + purchases.length, purchases: purchases.length });
+      }
+
       // ── BILL BEHIND A STOCK HISTORY ENTRY ─────────────────────────────────────────────────
       // GET /api/inventory?action=bill&reason=<the entry's text>
       // The stock history only stores a text like "Sale SALE-123456" or "PO Edit — PO-2026-022 (…)" — this finds the purchase order
@@ -70,10 +91,11 @@ export default async function handler(req, res) {
         const money = n => Math.round((Number(n) || 0) * 100) / 100;
         const qtyOf = i => Number(i.quantityReceived ?? i.quantity ?? i.qty) || 0;
 
-        // 1) purchase order
-        if (poRef) {
-          const po = await db.collection('purchaseOrders').findOne({ poNumber: poRef });
-          if (!po) return res.status(200).json({ found: false, ref: poRef, message: `Purchase order ${poRef} was not found (it may have been deleted).` });
+        // 1) purchase order — by its id when the history entry carries it (purchase receipts do), otherwise by the PO number in the text
+        const poId = String(req.query.kind === 'po' ? (req.query.id || '') : '');
+        if (poRef || (poId && ObjectId.isValid(poId))) {
+          const po = (poId && ObjectId.isValid(poId)) ? await db.collection('purchaseOrders').findOne({ _id: new ObjectId(poId) }) : await db.collection('purchaseOrders').findOne({ poNumber: poRef });
+          if (!po) return res.status(200).json({ found: false, ref: poRef || poId, message: `Purchase order ${poRef || ''} was not found (it may have been deleted).` });
           const lines = (Array.isArray(po.receivedItems) && po.receivedItems.length ? po.receivedItems : (po.items || []));
           const items = lines.map(i => ({ productId: String(i.productId || ''), name: i.productName || i.name || '', sku: i.sku || '', qty: qtyOf(i), price: money(i.costPrice), total: money(qtyOf(i) * (Number(i.costPrice) || 0)) }));
           const itemsTotal = money(items.reduce((t, i) => t + i.total, 0));
