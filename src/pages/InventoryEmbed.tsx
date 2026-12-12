@@ -5,16 +5,16 @@ import { Package, AlertTriangle, CheckCircle, XCircle, Search, ChevronDown, Chev
 const inr = (n: number) => '₹' + (Number(n) || 0).toLocaleString('en-IN', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
 const looksLikeBill = (reason: string) => /\bPO-\d{4}-\d+|\bSALE-\d+|\bTAGSORD-|\border\b|\bsale\b/i.test(reason || '');
 
-function BillModal({ reason, productId, productName, onClose }: { reason: string; productId: string; productName: string; onClose: () => void }) {
+function BillModal({ reason, productId, productName, billId, onClose }: { reason: string; productId: string; productName: string; billId?: string; onClose: () => void }) {
   const [state, setState] = useState<{ loading: boolean; error: string; bill: any | null }>({ loading: true, error: '', bill: null });
   useEffect(() => {
     let cancel = false;
-    fetch(`/api/inventory?action=bill&reason=${encodeURIComponent(reason)}`)
+    fetch(billId ? `/api/inventory?action=bill&kind=po&id=${encodeURIComponent(billId)}&reason=${encodeURIComponent(reason)}` : `/api/inventory?action=bill&reason=${encodeURIComponent(reason)}`)
       .then(r => r.json())
       .then(d => { if (!cancel) setState({ loading: false, error: d.found ? '' : (d.message || 'Bill not found.'), bill: d.found ? d : null }); })
       .catch(() => { if (!cancel) setState({ loading: false, error: 'Could not load the bill. Please try again.', bill: null }); });
     return () => { cancel = true; };
-  }, [reason]);
+  }, [reason, billId]);
 
   const b = state.bill;
   const isPurchase = b?.kind === 'purchase';
@@ -133,8 +133,22 @@ export function InventoryEmbed() {
   const [searchQuery, setSearchQuery] = useState('');
   const [filter, setFilter] = useState<FilterType>('all');
   const [expandedId, setExpandedId] = useState<string | null>(null);
-  const [billView, setBillView] = useState<{ reason: string; productId: string; productName: string } | null>(null);   // stock entry whose bill is open
+  const [billView, setBillView] = useState<{ reason: string; productId: string; productName: string; billId?: string } | null>(null);   // stock entry whose bill is open
   const [showAllHistory, setShowAllHistory] = useState<Set<string>>(new Set());
+  // Full history of the open item: sales + edits + manual changes + purchase receipts (the item's own log has no purchases)
+  const [history, setHistory] = useState<Record<string, { loading: boolean; entries: any[] | null }>>({});
+  const openProduct = products.find(p => p._id === expandedId);
+  const openLogLen = openProduct?.stock?.adjustmentLog?.length ?? 0;
+  useEffect(() => {
+    if (!expandedId) return;
+    let cancel = false;
+    setHistory(h => ({ ...h, [expandedId]: { loading: true, entries: h[expandedId]?.entries ?? null } }));
+    fetch(`/api/inventory?action=stockHistory&productId=${encodeURIComponent(expandedId)}`)
+      .then(r => r.json())
+      .then(d => { if (!cancel) setHistory(h => ({ ...h, [expandedId]: { loading: false, entries: Array.isArray(d.entries) ? d.entries : null } })); })
+      .catch(() => { if (!cancel) setHistory(h => ({ ...h, [expandedId]: { loading: false, entries: null } })); });
+    return () => { cancel = true; };
+  }, [expandedId, openLogLen]);
   const [editData, setEditData] = useState<Record<string, Partial<StockData>>>({});
   const [saving, setSaving] = useState<string | null>(null);
   const [saved, setSaved] = useState<string | null>(null);
@@ -1079,38 +1093,45 @@ export function InventoryEmbed() {
                         </div>
 
                         {/* Adjustment Log */}
-                        {product.stock.adjustmentLog && product.stock.adjustmentLog.length > 0 && (
+                        {(() => {
+                          const own = (product.stock.adjustmentLog || []).map((e: any, idx: number) => ({ ...e, source: 'log', logIndex: idx })).reverse();
+                          const merged = history[product._id]?.entries;
+                          const entries: any[] = merged ?? own;
+                          if (entries.length === 0 && !history[product._id]?.loading) return null;
+                          return (
                           <div className="border-t border-gray-100 pt-4">
                             <div className="flex items-center justify-between mb-2">
                               <p className="text-xs font-black uppercase tracking-widest text-gray-500">{showAllHistory.has(product._id) ? 'All Stock Entries' : 'Recent Adjustments'} <span className="normal-case font-bold text-gray-400">· tap a purchase or sale to open its bill</span></p>
-                              {product.stock.adjustmentLog.length > 10 && (
+                              {entries.length > 10 && (
                                 <button onClick={() => setShowAllHistory(prev => { const n = new Set(prev); if (n.has(product._id)) n.delete(product._id); else n.add(product._id); return n; })}
-                                  className="text-[10px] font-black uppercase tracking-widest text-[#FA5600] hover:underline">{showAllHistory.has(product._id) ? 'Show recent only' : `Show all ${product.stock.adjustmentLog.length}`}</button>
+                                  className="text-[10px] font-black uppercase tracking-widest text-[#FA5600] hover:underline">{showAllHistory.has(product._id) ? 'Show recent only' : `Show all ${entries.length}`}</button>
                               )}
                             </div>
                             <div className="space-y-1 max-h-60 overflow-y-auto">
-                              {(showAllHistory.has(product._id) ? [...product.stock.adjustmentLog].reverse() : [...product.stock.adjustmentLog].reverse().slice(0, 10)).map((log, i) => (
-                                <div key={i} className="flex justify-between items-center text-xs px-3 py-1.5 bg-gray-50 rounded-lg group">
+                              {history[product._id]?.loading && !merged && <p className="text-[11px] text-gray-400 animate-pulse px-1">Loading the full history…</p>}
+                              {(showAllHistory.has(product._id) ? entries : entries.slice(0, 10)).map((log: any, i: number) => (
+                                <div key={`${log.source}-${log.logIndex ?? ''}-${log.billId ?? ''}-${i}`} className={`flex justify-between items-center text-xs px-3 py-1.5 rounded-lg group ${log.source === 'purchase' ? 'bg-blue-50/60' : 'bg-gray-50'}`}>
                                   <span className={`font-black shrink-0 ${log.adjustment > 0 ? 'text-green-600' : 'text-red-500'}`}>
                                     {log.adjustment > 0 ? '+' : ''}{log.adjustment} {product.stock.unit}
                                   </span>
-                                  {looksLikeBill(log.reason) ? (
-                                    <button onClick={() => setBillView({ reason: log.reason, productId: product._id, productName: product.name })} title="Open the bill"
-                                      className="text-[#FA5600] hover:underline font-bold flex-1 mx-3 truncate text-left">📄 {log.reason}</button>
+                                  {log.source === 'purchase' || looksLikeBill(log.reason) ? (
+                                    <button onClick={() => setBillView({ reason: log.reason, productId: product._id, productName: product.name, billId: log.source === 'purchase' ? log.billId : undefined })} title="Open the bill"
+                                      className="text-[#FA5600] hover:underline font-bold flex-1 mx-3 truncate text-left">{log.source === 'purchase' ? '🛒 ' : '📄 '}{log.reason}</button>
                                   ) : (
                                     <span className="text-gray-500 flex-1 mx-3 truncate">{log.reason}</span>
                                   )}
-                                  <span className="text-gray-400 shrink-0 mr-2">{new Date(log.date).toLocaleDateString('en-IN')}</span>
-                                  <button
-                                    onClick={() => handleDeleteAdjustment(product, i)}
+                                  <span className="text-gray-400 shrink-0 mr-2">{log.date ? new Date(log.date).toLocaleDateString('en-IN') : ''}</span>
+                                  {log.source === 'log' ? <button
+                                    onClick={() => handleDeleteAdjustment(product, (product.stock.adjustmentLog?.length || 0) - 1 - log.logIndex)}
                                     className="shrink-0 w-5 h-5 rounded-full bg-red-50 text-red-400 hover:bg-red-500 hover:text-white transition-all flex items-center justify-center opacity-0 group-hover:opacity-100 text-[10px] font-black"
                                     title="Delete this entry"
-                                  >✕</button>
+                                  >✕</button> : <span className="w-5 shrink-0" title="Purchase receipts can't be deleted here — correct them from the purchase order" />}
                                 </div>
                               ))}
                             </div>
                           </div>
-                        )}
+                          );
+                        })()}
                       </>
                     )}
 
@@ -1200,7 +1221,7 @@ export function InventoryEmbed() {
           </div>
         </div>
       )}
-      {billView && <BillModal reason={billView.reason} productId={billView.productId} productName={billView.productName} onClose={() => setBillView(null)} />}
+      {billView && <BillModal reason={billView.reason} productId={billView.productId} productName={billView.productName} billId={billView.billId} onClose={() => setBillView(null)} />}
     </div>
   );
 }
