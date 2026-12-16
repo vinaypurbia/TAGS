@@ -70,6 +70,71 @@ export default async function handler(req, res) {
       return { receipts, inv, first, last, duplicated, extra, corrected, uncorrected: Math.max(0, extra - corrected) };
     };
 
+    // ── Stock left behind by edited purchase orders ──────────────────────────────────────────────
+    // Until now, editing a received PO and removing/replacing a product did not take that product's stock back. For every received PO this
+    // adds up what the PO put into each product's stock (receipts, edits, returns, corrections) and flags products that are no longer on
+    // the PO but still hold stock from it.
+    const STALE_REASONS_OUT = ['supplier_return', 'duplicate_receipt_correction', 'po_deleted', 'stale_po_stock_correction'];
+    const staleStockRows = async (onlyPoId = null) => {
+      const pos = await orders.find(onlyPoId ? { _id: new ObjectId(onlyPoId) } : { status: { $in: ['received', 'partially_returned'] } }).toArray();
+      const rows = [];
+      for (const po of pos) {
+        const poId = String(po._id);
+        const lines = po.receivedItems || po.items || [];
+        const present = new Set(lines.map(i => String(i.productId)));
+        const net = {};
+        for (const m of await movements.find({ referenceId: poId }).toArray()) {
+          const q = Number(m.quantity) || 0;
+          let d = 0;
+          if (m.reason === 'purchase_order' || m.reason === 'shortage_resolution') d = q;
+          else if (m.reason === 'po_edit') d = m.type === 'in' ? q : -q;
+          else if (STALE_REASONS_OUT.includes(m.reason)) d = -q;
+          else continue;
+          net[m.productId] = (net[m.productId] || 0) + d;
+        }
+        for (const [pid, n] of Object.entries(net)) {
+          if (n > 0 && !present.has(String(pid))) rows.push({ poId, poNumber: po.poNumber, supplier: po.supplier?.name || '', productId: pid, extra: n, nowOnPo: lines.map(i => i.productName).filter(Boolean).slice(0, 4) });
+        }
+      }
+      for (const r of rows) {
+        const inv = await inventory.findOne({ productId: r.productId });
+        let name = '';
+        try { name = (await db.collection('products').findOne({ _id: new ObjectId(r.productId) }, { projection: { name: 1 } }))?.name || ''; } catch { /* id not an ObjectId */ }
+        r.productName = name || r.productId;
+        r.currentStock = Number(inv?.currentStock) || 0;
+        r.removable = Math.min(r.extra, r.currentStock);
+        r.hasInventory = !!inv;
+      }
+      return rows;
+    };
+
+    // POST /api/purchase-orders?action=fixStaleStock   { items: [{ poId, productId }] }  — removes that stock (never below 0)
+    if (req.method === 'POST' && req.query.action === 'fixStaleStock') {
+      const wanted = (Array.isArray(req.body?.items) ? req.body.items : []).filter(x => x && x.poId && x.productId).slice(0, 200);
+      if (wanted.length === 0) return res.status(400).json({ error: 'items are required' });
+      const fixed = [], skipped = [];
+      for (const w of wanted) {
+        try {
+          const row = (await staleStockRows(String(w.poId))).find(r => r.productId === String(w.productId));   // recomputed here: the browser's numbers are never trusted
+          if (!row || !row.hasInventory || row.removable <= 0) { skipped.push({ poNumber: row?.poNumber || '', product: row?.productName || w.productId, why: !row ? 'nothing left to correct' : (!row.hasInventory ? 'no inventory record' : 'no stock left to remove') }); continue; }
+          const existing = await inventory.findOne({ productId: row.productId });
+          const newStock = Math.max(0, (Number(existing.currentStock) || 0) - row.removable);
+          const available = Math.max(0, newStock - (existing.reservedStock || 0));
+          const alert = existing.lowStockAlert || 5;
+          const stockStatus = available === 0 ? 'out_of_stock' : available <= alert ? 'low_stock' : 'in_stock';
+          await inventory.updateOne({ productId: row.productId }, {
+            $set: { currentStock: newStock, availableStock: available, stockStatus, updatedAt: new Date() },
+            $push: { adjustmentLog: { adjustment: -row.removable, reason: `Stale PO stock removed — ${row.poNumber} (product is no longer on this PO)`, date: new Date(), stockAfter: newStock } },
+          });
+          await movements.insertOne({ productId: row.productId, type: 'out', quantity: row.removable, reason: 'stale_po_stock_correction', referenceId: row.poId,
+            balanceBefore: Number(existing.currentStock) || 0, balanceAfter: newStock, note: `Stock removed — ${row.poNumber} no longer contains this product`, createdAt: new Date() });
+          await syncFrontendStatusIfAuto(inventory, row.productId, { ...existing, availableStock: available });
+          fixed.push({ poNumber: row.poNumber, product: row.productName, removed: row.removable, now: newStock, stillExtra: row.extra - row.removable });
+        } catch (e) { skipped.push({ poNumber: '', product: String(w.productId), why: e.message || 'failed' }); }
+      }
+      return res.status(200).json({ success: true, fixed, skipped });
+    }
+
     // ─────────────────────────────────────────────
     // GET /api/purchase-orders
     // ?id=xxx  → single PO
@@ -77,6 +142,9 @@ export default async function handler(req, res) {
     // ─────────────────────────────────────────────
     if (req.method === 'GET') {
       const { id, status } = req.query;
+
+      // GET /api/purchase-orders?action=staleStockAudit  — products still holding stock from POs they were removed from (nothing is changed)
+      if (req.query.action === 'staleStockAudit') return res.status(200).json({ success: true, rows: await staleStockRows() });
 
       // ── Correct a PO whose receipt got recorded more than once ─────────────────────────────────
       // GET /api/purchase-orders?action=fixDuplicateReceipts&poNumber=PO-2026-013             → PREVIEW (changes nothing)
@@ -790,10 +858,20 @@ export default async function handler(req, res) {
 
         const oldItems = po.receivedItems || po.items || [];
 
-        for (const newItem of items) {
-          const oldItem = oldItems.find(i => i.productId === newItem.productId);
-          const oldQty = Number(oldItem?.quantityReceived ?? oldItem?.quantity) || 0;
-          const newQty = Number(newItem.quantityReceived ?? newItem.quantity) || 0;
+        // Compare the PO per PRODUCT, old list against new list. Before, only products still on the new list were looked at, so a product
+        // you removed or replaced (e.g. chose the wrong toy, then picked the right one) kept the stock this PO had added to it.
+        const lineQty = i => Number(i.quantityReceived ?? i.quantity) || 0;
+        const oldQtyByPid = {}, newQtyByPid = {}, nameByPid = {};
+        for (const i of oldItems) { oldQtyByPid[i.productId] = (oldQtyByPid[i.productId] || 0) + lineQty(i); nameByPid[i.productId] = i.productName || nameByPid[i.productId]; }
+        for (const i of items) { newQtyByPid[i.productId] = (newQtyByPid[i.productId] || 0) + lineQty(i); nameByPid[i.productId] = i.productName || nameByPid[i.productId]; }
+        const stockChanges = Array.from(new Set([...Object.keys(oldQtyByPid), ...Object.keys(newQtyByPid)])).map(pid => ({
+          productId: pid, productName: nameByPid[pid] || pid, oldQty: oldQtyByPid[pid] || 0, newQty: newQtyByPid[pid] || 0,
+        }));
+        const removedNotes = [];
+
+        for (const newItem of stockChanges) {
+          const oldQty = newItem.oldQty;
+          const newQty = newItem.newQty;
           const diff = newQty - oldQty; // positive = more stock added, negative = stock removed
 
           if (diff === 0) continue;
@@ -816,7 +894,7 @@ export default async function handler(req, res) {
               $push: {
                 adjustmentLog: {
                   adjustment: diff,
-                  reason: `PO Edit — ${po.poNumber} (qty corrected: ${oldQty} → ${newQty})`,
+                  reason: newQty === 0 ? `PO Edit — ${po.poNumber} (item removed from this PO: ${oldQty} → 0)` : oldQty === 0 ? `PO Edit — ${po.poNumber} (item added: 0 → ${newQty})` : `PO Edit — ${po.poNumber} (qty corrected: ${oldQty} → ${newQty})`,
                   date: new Date(),
                   stockAfter: newStock,
                 }
@@ -832,7 +910,7 @@ export default async function handler(req, res) {
             referenceId: id,
             balanceBefore: existing.currentStock,
             balanceAfter: newStock,
-            note: `PO ${po.poNumber} edited — qty corrected: ${oldQty} → ${newQty}`,
+            note: newQty === 0 ? `PO ${po.poNumber} edited — item removed: ${oldQty} → 0` : oldQty === 0 ? `PO ${po.poNumber} edited — item added: 0 → ${newQty}` : `PO ${po.poNumber} edited — qty corrected: ${oldQty} → ${newQty}`,
             createdAt: new Date(),
           });
           await syncFrontendStatusIfAuto(inventory, newItem.productId, { ...existing, availableStock: available });
