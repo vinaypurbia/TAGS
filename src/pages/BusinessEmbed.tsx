@@ -2240,6 +2240,31 @@ function PurchaseOrdersModule({ showMsg }: any) {
     else setRcModal(m => ({ ...m, phase: 'error', message: d.error || 'The update failed. Nothing further was changed.' }));
   };
 
+  // ── Stock left behind by edited purchase orders: find it, show it, remove it only when you confirm ──
+  const [staleModal, setStaleModal] = useState<{ open: boolean; phase: 'loading' | 'review' | 'applying' | 'done' | 'error'; rows: any[]; picked: Record<string, boolean>; message: string; fixed: any[] }>({ open: false, phase: 'loading', rows: [], picked: {}, message: '', fixed: [] });
+  const staleKey = (r: any) => `${r.poId}:${r.productId}`;
+  const openStaleCheck = async () => {
+    setStaleModal({ open: true, phase: 'loading', rows: [], picked: {}, message: '', fixed: [] });
+    try {
+      const res = await fetch('/api/purchase-orders?action=staleStockAudit');
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok || !d.success) throw new Error(d.error || 'The server has not been updated yet. Upload the latest api/purchase-orders.js and redeploy.');
+      const picked: Record<string, boolean> = {}; (d.rows || []).forEach((r: any) => { if (r.removable > 0) picked[staleKey(r)] = true; });
+      setStaleModal(m => ({ ...m, phase: 'review', rows: d.rows || [], picked }));
+    } catch (e: any) { setStaleModal(m => ({ ...m, phase: 'error', message: e.message || 'Could not check the stock.' })); }
+  };
+  const applyStaleFix = async () => {
+    const items = staleModal.rows.filter(r => staleModal.picked[staleKey(r)]).map(r => ({ poId: r.poId, productId: r.productId }));
+    if (items.length === 0) return;
+    setStaleModal(m => ({ ...m, phase: 'applying' }));
+    try {
+      const res = await fetch('/api/purchase-orders?action=fixStaleStock', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ items }) });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok || !d.success) throw new Error(d.error || 'Failed');
+      setStaleModal(m => ({ ...m, phase: 'done', fixed: d.fixed || [], message: (d.skipped || []).length ? `${d.skipped.length} skipped: ${d.skipped.map((x: any) => `${x.product} (${x.why})`).join(', ')}` : '' }));
+    } catch (e: any) { setStaleModal(m => ({ ...m, phase: 'error', message: e.message || 'Could not fix the stock.' })); }
+  };
+
   const submitResolve = async () => {
     const data = await handleAction(resolveModal.po._id, 'resolve_shortage', { resolveType: resolveForm.resolveType, amount: Number(resolveForm.amount), paymentMode: resolveForm.paymentMode, notes: resolveForm.notes });
     if (data.success) { setResolveModal({ open: false, po: null }); setResolveForm({ resolveType: 'refund', amount: '', paymentMode: 'cash', notes: '' }); }
@@ -2251,10 +2276,13 @@ function PurchaseOrdersModule({ showMsg }: any) {
     <div className="space-y-4">
       <div className="flex justify-between items-center">
         <p className="text-sm text-gray-500 font-bold">{pos.length} purchase orders</p>
+        <div className="flex items-center gap-2">
+        <button onClick={openStaleCheck} className="text-xs font-black uppercase tracking-widest px-3 py-2 rounded-xl border-2 border-gray-200 text-gray-600 hover:border-[#FA5600] hover:text-[#FA5600] transition" title="Find products that still hold stock from a PO they were removed from">Check stock vs POs</button>
         <button onClick={() => { setShowForm(!showForm); setEditingPO(null); setImportNote(''); setForm({ supplierName: '', supplierContact: '', notes: '', expectedDate: '', items: [{ productId: '', productName: '', sku: '', quantity: '1', costPrice: '', imageUrl: '' }] }); }}
           className="flex items-center gap-2 bg-[#FA5600] text-white font-black text-xs uppercase tracking-widest px-4 py-2 rounded-xl hover:bg-[#E04A00] transition">
           <Plus className="w-4 h-4" /> New PO
         </button>
+        </div>
       </div>
 
       {showForm && (
@@ -2429,6 +2457,53 @@ function PurchaseOrdersModule({ showMsg }: any) {
               )}
             </div>
           ))}
+        </div>
+      )}
+
+      {/* Stock left behind by edited purchase orders */}
+      {staleModal.open && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 px-3" onClick={() => staleModal.phase !== 'applying' && setStaleModal(m => ({ ...m, open: false }))}>
+          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-2xl max-h-[92vh] flex flex-col" onClick={e => e.stopPropagation()}>
+            <div className="p-4 border-b border-gray-100 flex items-start justify-between gap-3">
+              <div>
+                <h3 className="font-black text-gray-900 text-sm uppercase tracking-widest">Stock vs purchase orders</h3>
+                <p className="text-[11px] text-gray-400 mt-0.5">Finds products that still hold stock from a PO they were later removed from or replaced on. Nothing changes until you confirm.</p>
+              </div>
+              <button onClick={() => setStaleModal(m => ({ ...m, open: false }))} disabled={staleModal.phase === 'applying'} className="text-gray-400 hover:text-gray-600 font-black text-xl disabled:opacity-30">✕</button>
+            </div>
+            <div className="p-4 overflow-y-auto flex-1 space-y-2">
+              {(staleModal.phase === 'loading' || staleModal.phase === 'applying') && <p className="py-12 text-center text-sm font-bold text-gray-500 animate-pulse">{staleModal.phase === 'loading' ? 'Checking all received purchase orders…' : 'Removing the extra stock…'}</p>}
+              {staleModal.phase === 'error' && <p className="text-sm font-bold text-red-700 bg-red-50 border border-red-200 rounded-xl p-4">{staleModal.message}</p>}
+              {staleModal.phase === 'review' && (staleModal.rows.length === 0
+                ? <p className="py-10 text-center text-sm font-bold text-green-700">✓ Nothing to fix. Every product's stock matches the purchase orders it came from.</p>
+                : <>
+                    <p className="text-xs font-bold text-gray-600">{staleModal.rows.length} product{staleModal.rows.length === 1 ? '' : 's'} still hold stock from a PO that no longer contains them. Tick the ones to correct:</p>
+                    {staleModal.rows.map(r => (
+                      <label key={staleKey(r)} className={`flex items-start gap-3 border rounded-xl p-3 cursor-pointer ${staleModal.picked[staleKey(r)] ? 'border-[#FA5600]/40 bg-orange-50/30' : 'border-gray-200'} ${r.removable <= 0 ? 'opacity-60' : ''}`}>
+                        <input type="checkbox" disabled={r.removable <= 0} checked={!!staleModal.picked[staleKey(r)]} onChange={e => { const v = e.target.checked; setStaleModal(m => ({ ...m, picked: { ...m.picked, [staleKey(r)]: v } })); }} className="mt-1 w-4 h-4 accent-[#FA5600]" />
+                        <div className="min-w-0 flex-1">
+                          <p className="text-sm font-black text-gray-800 truncate">{r.productName}</p>
+                          <p className="text-[11px] text-gray-500 font-bold">{r.poNumber}{r.supplier ? ` · ${r.supplier}` : ''} — this PO no longer contains it{r.nowOnPo?.length ? ` (it now has: ${r.nowOnPo.join(', ')})` : ''}</p>
+                          <p className="text-xs font-bold mt-0.5">Extra stock from this PO: <span className="text-red-500">{r.extra}</span> · in stock now: {r.currentStock}
+                            {r.removable > 0 ? <> → will become <span className="text-green-600">{r.currentStock - r.removable}</span></> : <span className="text-amber-600"> · nothing to remove (already sold or no stock record)</span>}
+                            {r.removable > 0 && r.removable < r.extra ? <span className="text-amber-600"> · only {r.removable} of {r.extra} can be removed (the rest was sold)</span> : null}</p>
+                        </div>
+                      </label>
+                    ))}
+                  </>)}
+              {staleModal.phase === 'done' && (
+                <div className="py-4 space-y-2">
+                  <p className="text-center text-base font-black text-green-700">✓ Stock corrected for {staleModal.fixed.length} product{staleModal.fixed.length === 1 ? '' : 's'}</p>
+                  {staleModal.fixed.map((f, i) => <p key={i} className="text-xs font-bold text-gray-600 text-center">{f.product}: removed {f.removed} (from {f.poNumber}) → now {f.now}</p>)}
+                  {staleModal.message && <p className="text-xs font-bold text-amber-700 bg-amber-50 rounded-lg p-3">{staleModal.message}</p>}
+                </div>
+              )}
+            </div>
+            <div className="flex gap-2 p-4 border-t border-gray-100">
+              {staleModal.phase === 'review' && staleModal.rows.length > 0 && <button onClick={applyStaleFix} disabled={!Object.values(staleModal.picked).some(Boolean)} className="flex-1 bg-[#FA5600] text-white font-black text-xs uppercase tracking-widest py-3 rounded-xl hover:bg-[#E04A00] transition disabled:opacity-50">Remove the extra stock ({Object.values(staleModal.picked).filter(Boolean).length})</button>}
+              <button onClick={() => setStaleModal(m => ({ ...m, open: false }))} disabled={staleModal.phase === 'applying'} className="flex-1 bg-gray-100 text-gray-600 font-black text-xs uppercase tracking-widest py-3 rounded-xl hover:bg-gray-200 disabled:opacity-40">{staleModal.phase === 'done' ? 'Done' : 'Close'}</button>
+            </div>
+          </div>
         </div>
       )}
 
