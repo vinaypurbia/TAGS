@@ -350,18 +350,18 @@ function splitNameAndCodes(name) {
 // Item number first (exact → unambiguous part such as "7634" of "7634-25"), then the product name
 async function findInFeed(feed, name, code) {
   const items = (await loadFeed(feed)).filter(p => p.imageUrl);
-  const toHit = p => ({ image: feedImageUrls(feed, p)[0], images: feedImageUrls(feed, p), title: `${p.name}${p.itemNumber && p.itemNumber !== p.name ? ` (${p.itemNumber})` : ''}`, page: feed.origin });
+  const toHit = (p, by = 'name') => ({ image: feedImageUrls(feed, p)[0], images: feedImageUrls(feed, p), title: `${p.name}${p.itemNumber && p.itemNumber !== p.name ? ` (${p.itemNumber})` : ''}`, page: feed.origin, by });
 
   const parts = splitNameAndCodes(name);
   const codes = new Set();
   [code, ...parts.codes].forEach(c => { const n = normCode(c); if (n.length >= 3) codes.add(n); });
   for (const c of codes) {
     const exact = items.filter(p => normCode(p.itemNumber) === c || normCode(p.id) === c || normCode(p.name) === c);
-    if (exact.length >= 1) return toHit(exact[0]);
+    if (exact.length >= 1) return toHit(exact[0], 'code');
   }
   for (const c of codes) {
     const part = items.filter(p => String(p.itemNumber || p.id || '').toLowerCase().split(/[^a-z0-9]+/).includes(c));
-    if (part.length === 1) return toHit(part[0]);
+    if (part.length === 1) return toHit(part[0], 'code');
   }
   // No code matched: compare the words of our name (with its code removed) against supplier listings that have real names
   const wordsOnly = parts.nameOnly || String(name || '');
@@ -612,9 +612,23 @@ function imageSearchProvider() {
 }
 function searchError(message, code) { const e = new Error(message); e.code = code; return e; }
 
+// Search results are remembered for 30 days, so searching the same words again never uses another search credit.
+let imgCacheReady = null;
+async function imageCacheCol() {
+  try {
+    const col = (await getClient()).db('tagsdb').collection('imageSearchCache');
+    if (!imgCacheReady) imgCacheReady = col.createIndex({ at: 1 }, { expireAfterSeconds: 30 * 24 * 3600 }).catch(() => {});
+    await imgCacheReady;
+    return col;
+  } catch { return null; }
+}
+
 async function fetchImageCandidates(query, page = 1) {
   const provider = imageSearchProvider();
   if (!provider) throw searchError('Picture search is not set up yet. Add SERPER_API_KEY (or SERPAPI_API_KEY) in your server settings.', 'NOT_CONFIGURED');
+  const cacheKey = `${provider}|${page}|${String(query).trim().toLowerCase()}`;
+  const cache = await imageCacheCol();
+  if (cache) { try { const hit = await cache.findOne({ _id: cacheKey }); if (hit && Array.isArray(hit.raw)) return hit.raw; } catch { /* no cache → search normally */ } }
   let r, raw = [];
   const guard = (status) => {
     if (status === 401 || status === 403) throw searchError('The picture-search key was rejected. Check the key in your server settings.', 'BAD_KEY');
@@ -642,6 +656,7 @@ async function fetchImageCandidates(query, page = 1) {
   } else {
     throw searchError(`Unknown IMAGE_SEARCH_PROVIDER "${provider}"`, 'NOT_CONFIGURED');
   }
+  if (cache && raw.length) cache.updateOne({ _id: cacheKey }, { $set: { raw, at: new Date() } }, { upsert: true }).catch(() => {});
   return raw;
 }
 
@@ -1411,6 +1426,18 @@ function normalizeClassification(o, tx) {
   return out;
 }
 
+// AI search keywords, tidied: lowercase, unique, short, at most 14
+function cleanSearchKeywords(v) {
+  const arr = Array.isArray(v) ? v : (typeof v === 'string' ? v.split(/[,;\n]+/) : []);
+  const out = [];
+  for (const k of arr) {
+    const w = String(k ?? '').toLowerCase().replace(/[^\p{L}\p{N}\s-]+/gu, ' ').replace(/\s+/g, ' ').trim();
+    if (w.length >= 2 && w.length <= 30 && !out.includes(w)) out.push(w);
+    if (out.length >= 14) break;
+  }
+  return out;
+}
+
 // A suggested product name from the AI, tidied: single spaces, no quotes, no trailing punctuation, sensible length
 function cleanSuggestedName(v) {
   let n = String(v ?? '').replace(/["“”]/g, '').replace(/\s+/g, ' ').trim().replace(/[\s.,;:\-–—]+$/, '');
@@ -1439,13 +1466,14 @@ async function classifyProducts(items, tasks, tx) {
         `Never invent a new category when an existing one fits; use plain shop-style names such as "RC Toys" or "Musical Toys".\n`
       : '') +
     (tasks.age ? `\nAGE GROUP. ${AGE_RULES_TEXT}\n` : '') +
+    (tasks.keywords ? `\nSEARCH KEYWORDS. "keywords": 8 to 14 short search words or two-word phrases that a customer might type to find this product: what it is, what it does, the theme or character, how it is used or gifted, English synonyms and common Hindi/Hinglish words people really use (for example gaadi, pichkari, gudiya, baja). Lowercase, no punctuation, no repeating the words already in the product name, no brand names unless printed on the pack, nothing misleading.\n` : '') +
     (tasks.name ? `\nNAME. The names we got from suppliers are often odd or just codes. Look closely at each item's picture and its PACKAGING and read any text printed on the box or package (English words, model names, model numbers). ` +
         `"suggestedName": a clear product name exactly as the packaging calls it, in Title Case, at most 60 characters, the way a customer would search for it in a shop (product type + the distinctive name printed on the pack, e.g. "Mini Funny Mobile Phone" or "Remote Control Land Rover Car"). ` +
         `Leave out supplier jargon (BULK, WHOLESALE, ITEM NO, carton or pack counts). Add a model number at the end only when it is printed prominently on the packaging. Never invent a brand or words that are not visible. ` +
         `If the packaging has no readable text, name the toy by what it clearly is. If the item has no picture, or the current name already matches the packaging, return the current name unchanged. ` +
         `"nameSource": "packaging" when you read the name from printed text, "picture" when you named it from what the toy looks like, "unchanged" when you kept the current name.\n` : '') +
     `\nReturn ONLY a JSON array with EXACTLY ${items.length} elements in the SAME ORDER as the items: [{"item": <item number>` +
-    (tasks.category ? `, "category": string, "subcategory": string, "newCategory": object|null` : '') + (tasks.age ? `, "ageGroups": string[]` : '') + (tasks.name ? `, "suggestedName": string, "nameSource": string` : '') + `}]` });
+    (tasks.category ? `, "category": string, "subcategory": string, "newCategory": object|null` : '') + (tasks.age ? `, "ageGroups": string[]` : '') + (tasks.name ? `, "suggestedName": string, "nameSource": string` : '') + (tasks.keywords ? `, "keywords": string[]` : '') + `}]` });
 
   const out = await callGemini(parts);
   let arr = Array.isArray(out) ? out : (out && typeof out === 'object' ? (Object.values(out).find(Array.isArray) || null) : null);
@@ -1459,6 +1487,7 @@ async function classifyProducts(items, tasks, tx) {
       ...(tasks.category ? { category: n.category, subcategory: n.subcategory, newCategory: n.newCategory } : {}),
       ...(tasks.age ? { ageGroups: n.ageGroups } : {}),
       ...(tasks.name ? { suggestedName: cleanSuggestedName(hit.suggestedName), nameSource: ['packaging', 'picture', 'unchanged'].includes(hit.nameSource) ? hit.nameSource : '' } : {}),
+      ...(tasks.keywords ? { keywords: cleanSearchKeywords(hit.keywords) } : {}),
     };
   });
   return map;
@@ -1487,7 +1516,259 @@ async function ensureCategoryPair(catCol, category, subcategory) {
   return { category: main.name, subcategory: finalSub, created };
 }
 
+// ═══════════════════════════════════════════════════════════════════════════════════════════
+// SMART SEARCH — finds a product from ANY related word, not just a piece of its name.
+//  • words in any order ("car remote" finds "Remote Control Car"), singular/plural, small spelling mistakes
+//  • related words in English, Hindi and Hinglish ("gaadi" → car, "pichkari" → water gun, "gudiya" → doll)
+//  • ages ("toy for 5 year old", "3-5 saal") rank products tagged with that age group
+//  • looks in the name, former supplier names, AI keywords, category, description (and, for the admin only, supplier names)
+//  • when almost nothing is found, the AI widens the query into related product words (remembered, so the same query costs nothing twice)
+// ═══════════════════════════════════════════════════════════════════════════════════════════
+const SEARCH_SYNONYM_GROUPS = [
+  ['car', 'gaadi', 'gadi', 'vehicle', 'suv', 'jeep', 'racing', 'sedan', 'taxi'],
+  ['bike', 'motorcycle', 'motorbike', 'scooter', 'scooty'],
+  ['cycle', 'bicycle', 'tricycle', 'trike'],
+  ['truck', 'lorry', 'tipper', 'dumper', 'trailer', 'container', 'jcb', 'excavator', 'crane', 'bulldozer', 'construction'],
+  ['bus', 'schoolbus', 'coach'],
+  ['gun', 'pistol', 'blaster', 'shooter', 'shooting', 'bandook', 'nerf', 'revolver', 'rifle', 'sniper', 'toygun'],
+  ['pichkari', 'pichkaari', 'watergun', 'squirt', 'holi', 'sprayer'],
+  ['doll', 'gudiya', 'gudia', 'barbie', 'dollhouse'],
+  ['teddy', 'teddybear', 'plush', 'plushie', 'stuffed', 'softtoy', 'bear'],
+  ['ball', 'gend', 'football', 'soccer', 'basketball', 'volleyball'],
+  ['cricket', 'bat', 'wicket', 'stump', 'batting'],
+  ['train', 'rail', 'railgadi', 'locomotive', 'metro'],
+  ['plane', 'airplane', 'aeroplane', 'jahaz', 'jet', 'aircraft', 'glider', 'flight'],
+  ['helicopter', 'chopper', 'heli'],
+  ['boat', 'ship', 'submarine', 'speedboat', 'nav'],
+  ['robot', 'robo', 'transformer', 'optimus', 'android'],
+  ['remote', 'rc', 'radio', 'wireless', 'controlled'],
+  ['battery', 'cell', 'rechargeable', 'charging', 'usb'],
+  ['puzzle', 'jigsaw', 'pahel', 'tangram', 'brainteaser'],
+  ['block', 'lego', 'brick', 'building', 'stacking', 'blocks'],
+  ['kitchen', 'cooking', 'chulha', 'rasoi', 'kitchenset', 'masterchef'],
+  ['clay', 'slime', 'dough', 'playdough', 'putty', 'plasticine', 'mud'],
+  ['piano', 'keyboard', 'musical', 'music', 'guitar', 'drum', 'violin', 'flute', 'harmonica', 'instrument', 'dholak', 'xylophone'],
+  ['phone', 'mobile', 'telephone', 'smartphone', 'cellphone'],
+  ['laptop', 'computer', 'pc', 'tablet', 'notebook'],
+  ['baby', 'infant', 'toddler', 'newborn', 'nursery'],
+  ['gift', 'giftset', 'present', 'birthday', 'party', 'hamper', 'return'],
+  ['dinosaur', 'dino', 'trex', 'jurassic'],
+  ['animal', 'jungle', 'zoo', 'wildlife', 'lion', 'tiger', 'elephant', 'dog', 'cat', 'puppy', 'kitten', 'horse'],
+  ['light', 'led', 'torch', 'lamp', 'glow', 'flashlight'],
+  ['spinner', 'fidget', 'spin', 'popit', 'squishy', 'squishie', 'sensory', 'antistress', 'stress', 'stressball'],
+  ['keychain', 'keyring', 'keyholder', 'key'],
+  ['bag', 'backpack', 'bagpack', 'schoolbag', 'lunchbox', 'tiffin', 'bottle', 'sipper'],
+  ['stationery', 'pencil', 'pen', 'crayon', 'marker', 'painting', 'paint', 'colour', 'color', 'art', 'craft', 'drawing', 'sketch'],
+  ['board', 'boardgame', 'ludo', 'carrom', 'chess', 'monopoly', 'game', 'cards', 'uno'],
+  ['magic', 'trick', 'magician'],
+  ['science', 'experiment', 'stem', 'educational', 'learning', 'learn', 'alphabet', 'abc', 'counting', 'kit'],
+  ['swimming', 'pool', 'float', 'tube', 'beach', 'inflatable'],
+  ['superhero', 'spiderman', 'avengers', 'marvel', 'hulk', 'ironman', 'batman', 'superman', 'captain'],
+  ['sword', 'talwar', 'knife', 'weapon', 'ninja', 'samurai', 'axe'],
+  ['bubble', 'soap', 'blower'],
+  ['kite', 'patang', 'manjha'],
+  ['tent', 'playhouse', 'castle'],
+  ['swing', 'jhula', 'slide', 'seesaw', 'playground'],
+  ['walker', 'trolley', 'pram', 'stroller', 'rider', 'rideon'],
+  ['rattle', 'teether', 'jhunjhuna', 'teething'],
+  ['costume', 'fancy', 'cosplay', 'mask', 'dress'],
+  ['gadget', 'electronic', 'smartwatch', 'watch'],
+  ['umbrella', 'chhata', 'raincoat'],
+];
+const SEARCH_SYN = new Map();
+SEARCH_SYNONYM_GROUPS.forEach(g => g.forEach(w => { if (!SEARCH_SYN.has(w)) SEARCH_SYN.set(w, new Set()); g.forEach(x => { if (x !== w) SEARCH_SYN.get(w).add(x); }); }));
+const SEARCH_STOP = new Set(['a', 'an', 'the', 'for', 'of', 'and', 'with', 'in', 'on', 'to', 'toy', 'item', 'set', 'pack', 'pcs', 'pc', 'piece', 'best', 'good', 'new', 'buy', 'online', 'price', 'old', 'year', 'yr', 'saal', 'ka', 'ki', 'ke', 'ek', 'do', 'wala', 'wali', 'mujhe', 'chahiye', 'hai', 'liye', 'under', 'below', 'cheap', 'kids']);
+const SEARCH_OPTIONAL = new Set(['boy', 'girl', 'child', 'children', 'man', 'woman', 'men', 'women', 'gift', 'best']);
+
+function searchStem(w) {
+  if (w.length > 4 && w.endsWith('ies')) return w.slice(0, -3) + 'y';
+  if (w.length > 3 && w.endsWith('s') && !w.endsWith('ss')) return w.slice(0, -1);
+  return w;
+}
+function searchTokens(s) {
+  return String(s ?? '').toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/[^\p{L}\p{N}\s]+/gu, ' ').split(/\s+/).filter(Boolean).map(searchStem);
+}
+function levWithin(a, b, max) {            // edit distance, stopping early once it exceeds `max`
+  if (Math.abs(a.length - b.length) > max) return max + 1;
+  let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i]; let rowMin = i;
+    for (let j = 1; j <= b.length; j++) {
+      const v = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      cur.push(v); if (v < rowMin) rowMin = v;
+    }
+    if (rowMin > max) return max + 1;
+    prev = cur;
+  }
+  return prev[b.length];
+}
+const ageBandOf = n => n <= 2 ? '0-2' : n <= 5 ? '3-5' : n <= 8 ? '6-8' : n <= 12 ? '9-12' : '13+';
+function parseAgeBands(q) {                 // "5 year old", "3-5 saal", "2 to 4 yrs", "8+ years"
+  const bands = new Set();
+  const re = /(\d{1,2})\s*(?:-|to)?\s*(\d{1,2})?\s*(\+)?\s*(?:years?|yrs?|yr|saal|sal|yo)\b/gi;
+  const rest = String(q || '').replace(re, (m, a, b, plus) => {
+    const lo = parseInt(a, 10); let hi = b ? parseInt(b, 10) : lo; if (plus) hi = 14;
+    if (lo >= 0 && lo <= 18) for (let n = lo; n <= Math.min(Math.max(hi, lo), 16); n++) bands.add(ageBandOf(n));
+    return ' ';
+  });
+  return { bands: Array.from(bands), rest };
+}
+
+// Light copy of every product's searchable text, kept in memory for 30 seconds (the shop has hundreds of products, so this is tiny and fast)
+let SEARCH_IDX = { at: 0, rows: [] };
+async function getSearchRows(collection) {
+  if (Date.now() - SEARCH_IDX.at < 30000 && SEARCH_IDX.rows.length) return SEARCH_IDX.rows;
+  const docs = await collection.find({}, { projection: { name: 1, description: 1, category: 1, subcategory: 1, altNames: 1, searchKeywords: 1, ageGroups: 1, sku: 1, createdAt: 1 } }).toArray();
+  const rows = docs.map(d => ({
+    id: String(d._id), name: String(d.name || '').toLowerCase(), nameTok: searchTokens(d.name),
+    kwTok: searchTokens([...(d.searchKeywords || []), ...(d.altNames || []), d.sku || ''].join(' ')),
+    catTok: searchTokens(`${d.category || ''} ${d.subcategory || ''}`), descTok: new Set(searchTokens(String(d.description || '').slice(0, 700))),
+    ages: Array.isArray(d.ageGroups) ? d.ageGroups : [], created: d.createdAt ? new Date(d.createdAt).getTime() || 0 : 0,
+  }));
+  SEARCH_IDX = { at: Date.now(), rows };
+  return rows;
+}
+
+// Which suppliers each product was bought from (from the purchase orders). Admin only.
+let SUP_IDX = { at: 0, byProduct: new Map(), list: [] };
+async function getSupplierIndex(purchaseOrdersCol) {
+  if (Date.now() - SUP_IDX.at < 120000 && SUP_IDX.list.length) return SUP_IDX;
+  const pos = await purchaseOrdersCol.find({ status: { $ne: 'cancelled' } }, { projection: { supplier: 1, items: 1, receivedItems: 1 } }).toArray();
+  const byProduct = new Map(), sup = new Map();
+  for (const po of pos) {
+    const name = String(po.supplier?.name || '').trim(); if (!name) continue;
+    const key = name.toLowerCase(); if (!sup.has(key)) sup.set(key, { name, ids: new Set() });
+    for (const l of [...(po.items || []), ...(po.receivedItems || [])]) {
+      const pid = String(l.productId || ''); if (!pid) continue;
+      sup.get(key).ids.add(pid);
+      if (!byProduct.has(pid)) byProduct.set(pid, new Set()); byProduct.get(pid).add(name);
+    }
+  }
+  SUP_IDX = { at: Date.now(), byProduct, list: Array.from(sup.values()).map(s => ({ name: s.name, productIds: Array.from(s.ids) })).sort((a, b) => b.productIds.length - a.productIds.length) };
+  return SUP_IDX;
+}
+
+function scoreSearchRow(row, qTokens, suppliers) {
+  let total = 0, required = 0, reqMatched = 0, matched = 0;
+  for (const qt of qTokens) {
+    let best = 0;
+    for (const { f, w } of qt.forms) {
+      let sc = 0;
+      for (const tk of row.nameTok) { if (tk === f) sc = Math.max(sc, 10); else if (f.length >= 3 && tk.startsWith(f)) sc = Math.max(sc, 7); }
+      if (f.length >= 3 && sc < 5 && row.name.includes(f)) sc = 5;
+      for (const tk of row.kwTok) { if (tk === f) sc = Math.max(sc, 8); else if (f.length >= 3 && tk.startsWith(f)) sc = Math.max(sc, 6); }
+      for (const tk of row.catTok) { if (tk === f) sc = Math.max(sc, 5); else if (f.length >= 4 && tk.startsWith(f)) sc = Math.max(sc, 3); }
+      if (row.descTok.has(f)) sc = Math.max(sc, 2.5);
+      if (suppliers) for (const sn of suppliers) { if (sn.tok.includes(f)) sc = Math.max(sc, 6); else if (f.length >= 4 && sn.str.includes(f)) sc = Math.max(sc, 4); }
+      best = Math.max(best, sc * w);
+    }
+    if (best === 0 && qt.t.length >= 4 && !qt.noFuzzy) {      // spelling mistakes: one letter off (two for long words)
+      const maxD = qt.t.length >= 8 ? 2 : 1;
+      for (const tk of row.nameTok.concat(row.kwTok)) { if (Math.abs(tk.length - qt.t.length) <= maxD && levWithin(tk, qt.t, maxD) <= maxD) { best = 4; break; } }
+    }
+    if (!qt.optional) { required++; if (best > 0) reqMatched++; }
+    if (best > 0) matched++;
+    total += best;
+  }
+  return { total, required, reqMatched, matched };
+}
+const makeQueryToken = (t, optional, weight = 1) => ({
+  t, optional, noFuzzy: false,
+  forms: [{ f: t, w: weight }, ...Array.from(SEARCH_SYN.get(t) || []).map(x => ({ f: searchStem(x), w: 0.8 * weight }))],
+});
+
+// Asks the AI what a vague or unusual search could mean, in product words. Remembered for 60 days.
+const AI_QUERY_CACHE = new Map();
+let aiQueryIndexed = false;
+async function aiExpandQuery(q) {
+  const key = searchTokens(q).join(' ');
+  if (!key || key.length < 3 || !GEMINI_API_KEY) return null;
+  if (AI_QUERY_CACHE.has(key)) return AI_QUERY_CACHE.get(key);
+  let col = null;
+  try {
+    col = (await getClient()).db('tagsdb').collection('searchExpansions');
+    if (!aiQueryIndexed) { aiQueryIndexed = true; await col.createIndex({ at: 1 }, { expireAfterSeconds: 60 * 24 * 3600 }).catch(() => {}); }
+    const hit = await col.findOne({ _id: key });
+    if (hit) { AI_QUERY_CACHE.set(key, hit.v); return hit.v; }
+  } catch { col = null; }
+  try {
+    const out = await callGemini([{ text:
+      `A customer of an Indian toy & gadget shop typed this in the shop's search box: "${String(q).slice(0, 100)}". It may be Hindi/Hinglish, misspelled, or describe what they want (e.g. "gift for 5 year old boy").\n` +
+      `Return ONLY JSON: {"terms": string[], "ageGroups": string[]}.\n` +
+      `- terms: up to 8 short single words that products of that kind would have in their NAME or description in a toy shop (English first; add common Hindi/Hinglish words if they fit). No generic words such as toy, kids, gift, best.\n` +
+      `- ageGroups: any of "0-2","3-5","6-8","9-12","13+" if the customer says or clearly implies an age, otherwise [].` }]);
+    const terms = (Array.isArray(out?.terms) ? out.terms : []).map(t => String(t).toLowerCase().trim()).filter(t => t && t.length >= 3 && t.length <= 24 && !SEARCH_STOP.has(t)).slice(0, 8);
+    const ageGroups = (Array.isArray(out?.ageGroups) ? out.ageGroups : []).map(String).filter(a => AGE_KEYS.includes(a));
+    const v = { terms, ageGroups };
+    AI_QUERY_CACHE.set(key, v);
+    if (col) col.updateOne({ _id: key }, { $set: { v, at: new Date() } }, { upsert: true }).catch(() => {});
+    return v;
+  } catch { return null; }
+}
+
+async function smartProductSearch(collection, purchaseOrdersCol, rawQuery, { admin = false, limit = 200 } = {}) {
+  const q = String(rawQuery || '').trim().slice(0, 120);
+  if (!q) return { ids: [], expanded: [], usedAI: false, ageGroups: [] };
+  const rows = await getSearchRows(collection);
+  const supIdx = admin ? await getSupplierIndex(purchaseOrdersCol).catch(() => null) : null;
+  const suppliersOf = id => {
+    const set = supIdx?.byProduct.get(id); if (!set) return null;
+    return Array.from(set).map(n => ({ str: n.toLowerCase(), tok: searchTokens(n) }));
+  };
+
+  const { bands, rest } = parseAgeBands(q);
+  const allTok = searchTokens(rest);
+  let use = allTok.filter(t => !SEARCH_STOP.has(t) && !/^\d{1,2}$/.test(t));
+  if (use.length === 0 && bands.length === 0) use = allTok.filter(t => !/^\d{1,2}$/.test(t));      // only stop words, e.g. "toys"  (with an age, e.g. "toys for 4 year old", it is an age question)
+  let qTokens = use.map(t => makeQueryToken(t, SEARCH_OPTIONAL.has(t)));
+  if (qTokens.length && qTokens.every(t => t.optional)) qTokens[0].optional = false;
+  const phrase = use.join(' ');
+
+  const run = (tokens, mode) => {
+    const out = [];
+    for (const row of rows) {
+      const r = scoreSearchRow(row, tokens, suppliersOf(row.id));
+      let ok;
+      if (mode === 'any') ok = r.matched > 0;
+      else ok = r.required > 0 ? (r.reqMatched === r.required || (r.required >= 3 && r.reqMatched >= Math.ceil(r.required * 0.6))) : r.matched > 0;
+      if (!ok) continue;
+      let score = r.total;
+      if (mode !== 'any' && r.required > 0 && r.reqMatched < r.required) score *= 0.6;       // partial match ranks lower
+      if (phrase && row.nameTok.join(' ').includes(phrase)) score += 12; else if (phrase && row.nameTok.join(' ').startsWith(phrase.split(' ')[0])) score += 3;
+      if (bands.length && row.ages.some(a => bands.includes(a))) score += 4;
+      out.push({ id: row.id, score, created: row.created });
+    }
+    return out;
+  };
+
+  let results;
+  if (qTokens.length === 0) {
+    // an age-only question ("5 year old"): products tagged with that age group
+    results = bands.length ? rows.filter(r => r.ages.some(a => bands.includes(a))).map(r => ({ id: r.id, score: 4, created: r.created })) : [];
+  } else results = run(qTokens, 'all');
+
+  // Almost nothing found → let the AI translate the question into product words (cached), then search those too
+  let usedAI = false, expanded = [], aiBands = [];
+  if (results.length < 3 && q.length >= 3) {
+    const ai = await aiExpandQuery(q);
+    if (ai && (ai.terms.length || ai.ageGroups.length)) {
+      usedAI = true; expanded = ai.terms; aiBands = ai.ageGroups;
+      const have = new Set(results.map(r => r.id));
+      if (ai.terms.length) {
+        const aiTokens = ai.terms.map(t => makeQueryToken(searchStem(t), true, 0.7));
+        for (const r of run(aiTokens, 'any')) if (!have.has(r.id)) { results.push({ ...r, score: r.score * 0.7 }); have.add(r.id); }
+      }
+      if (aiBands.length && (results.length === 0 || ai.terms.length === 0)) {
+        for (const r of rows) if (!have.has(r.id) && r.ages.some(a => aiBands.includes(a)) && ai.terms.length === 0) results.push({ id: r.id, score: 2, created: r.created });
+      }
+    }
+  }
+  results.sort((a, b) => b.score - a.score || b.created - a.created);
+  return { ids: results.slice(0, limit).map(r => r.id), expanded, usedAI, ageGroups: bands.length ? bands : aiBands };
+}
+
 export default async function handler(req, res) {
+  if (req.method !== 'GET') { SEARCH_IDX.at = 0; SUP_IDX.at = 0; }   // products or purchase orders may have changed → rebuild the search copy
 
     // ── Full database backup — POST /api/products?backup=true  (header: x-backup-key) ──────────
     // Downloads every collection in the database as one JSON file.
@@ -1589,6 +1870,22 @@ export default async function handler(req, res) {
 
     // ── High-resolution picture search — POST /api/products?imageSearch=true  { name, category?, query?, minSize? } ──
     // → { results: [{ url, thumb, width, height, title, source, page }] }, best match first.
+    // ── How many picture searches are left this month (SerpApi shows it; other providers don't) — GET /api/products?imageCredits=true
+    if (req.method === 'GET' && req.query.imageCredits === 'true') {
+      const provider = imageSearchProvider();
+      if (!provider) return res.status(200).json({ configured: false });
+      if (provider === 'serpapi') {
+        try {
+          const r = await fetch(`https://serpapi.com/account.json?api_key=${encodeURIComponent(process.env.SERPAPI_API_KEY)}`, { signal: AbortSignal.timeout(8000) });
+          const d = await r.json();
+          const left = d.plan_searches_left ?? d.total_searches_left ?? null;
+          const total = d.searches_per_month ?? d.plan_searches_per_month ?? null;
+          return res.status(200).json({ configured: true, provider, left: left === null ? null : Number(left), total: total === null ? null : Number(total) });
+        } catch { return res.status(200).json({ configured: true, provider, left: null }); }
+      }
+      return res.status(200).json({ configured: true, provider, left: null });
+    }
+
     if (req.method === 'POST' && req.query.imageSearch === 'true') {
       const { name, category, query, minSize, attempt, exclude, itemCode, refUrl, verify } = req.body || {};
       const nm = String(name || '').trim();
@@ -1597,6 +1894,23 @@ export default async function handler(req, res) {
       const { q, page } = imageQueryForAttempt(att, nm, cat, String(itemCode || '').trim(), String(query || '').trim());
       if (!String(q).trim()) return res.status(400).json({ error: 'A product name or search text is required' });
       try {
+        // 1) FREE first: the supplier's own website photo (Toys Zone etc.). When found, that is the answer for the first search and no
+        //    search credit is used. "Recheck" (attempt 1+) goes on to the web search, which uses credits.
+        if (att === 0 && nm && !String(query || '').trim()) {
+          const supplierHits = [];
+          for (const feed of SUPPLIER_FEEDS) {
+            try {
+              const h = await findInFeed(feed, nm, String(itemCode || ''));
+              if (!h) continue;
+              let working = '';
+              for (const u of (h.images && h.images.length ? h.images : [h.image])) {   // pick the picture address that really loads
+                try { const pr = await fetch(u, { headers: { 'User-Agent': SUPPLIER_UA }, signal: AbortSignal.timeout(6000) }); const ok = pr.ok && String(pr.headers.get('content-type') || '').startsWith('image/'); try { await pr.body?.cancel(); } catch {} if (ok) { working = u; break; } } catch { /* try next */ }
+              }
+              if (working) supplierHits.push({ url: working, thumb: working, width: 0, height: 0, title: h.title, source: feed.origin.replace(/^https?:\/\//, ''), page: feed.origin, supplier: feed.id, supplierBy: h.by });
+            } catch { /* supplier lookup is best-effort */ }
+          }
+          if (supplierHits.length) return res.status(200).json({ success: true, query: q, attempt: 0, page: 1, provider: 'supplier', aiChecked: false, supplierOnly: true, results: supplierHits });
+        }
         let verifyOpts = null;
         if (verify !== false && GEMINI_API_KEY && nm) {
           let refPart = null;
@@ -1831,8 +2145,8 @@ export default async function handler(req, res) {
       const list = (Array.isArray(req.body?.items) ? req.body.items : []).filter(i => i && i.id && i.name).slice(0, 8)
         .map(i => ({ id: String(i.id), name: String(i.name).slice(0, 200), category: String(i.category || ''), subcategory: String(i.subcategory || ''), imageUrl: i.imageUrl ? String(i.imageUrl) : '' }));
       if (list.length === 0) return res.status(400).json({ error: 'items are required' });
-      const tasks = { category: req.body?.tasks?.category !== false, age: req.body?.tasks?.age !== false, name: req.body?.tasks?.name === true };
-      if (!tasks.category && !tasks.age && !tasks.name) return res.status(400).json({ error: 'Choose at least one thing to check' });
+      const tasks = { category: req.body?.tasks?.category !== false, age: req.body?.tasks?.age !== false, name: req.body?.tasks?.name === true, keywords: req.body?.tasks?.keywords === true };
+      if (!tasks.category && !tasks.age && !tasks.name && !tasks.keywords) return res.status(400).json({ error: 'Choose at least one thing to check' });
       try {
         const tx = await loadTaxonomy(db);
         if (tasks.category && tx.mains.length === 0) return res.status(400).json({ error: 'There are no categories yet. Add your categories in the CATS tab first.' });
@@ -1906,6 +2220,7 @@ export default async function handler(req, res) {
           const newName = typeof u.name === 'string' ? cleanSuggestedName(u.name) : '';
           const oldName = typeof u.oldName === 'string' ? u.oldName.trim().slice(0, 150) : '';
           if (newName && oldName && newName.toLowerCase() !== oldName.toLowerCase()) { set.name = newName; renamed.push({ id: String(u.id), name: newName }); }
+          if (Array.isArray(u.keywords)) { const kw = cleanSearchKeywords(u.keywords); if (kw.length) set.searchKeywords = kw; }
           if (Object.keys(set).length === 0) continue;
           set.updatedAt = new Date();
           const upd = { $set: set };
@@ -1929,6 +2244,7 @@ export default async function handler(req, res) {
           if (done.category) markSet['aiOrganizedTasks.category'] = true;
           if (done.age) markSet['aiOrganizedTasks.age'] = true;
           if (done.name) markSet['aiOrganizedTasks.name'] = true;
+          if (done.keywords) markSet['aiOrganizedTasks.keywords'] = true;
           const m = await collection.updateMany({ _id: { $in: reviewed.map(id => new ObjectId(id)) } }, { $set: markSet });
           marked = m.modifiedCount;
         }
@@ -2424,6 +2740,17 @@ export default async function handler(req, res) {
         });
       }
 
+      // ── Smart search ids (used by the admin Products screen) — GET /api/products?smartSearch=true&q=...&adminView=true
+      if (req.query.smartSearch === 'true') {
+        const r = await smartProductSearch(collection, purchaseOrders, String(req.query.q || ''), { admin: req.query.adminView === 'true' });
+        return res.status(200).json({ success: true, ids: r.ids, terms: r.expanded, usedAI: r.usedAI, ageGroups: r.ageGroups });
+      }
+      // ── Suppliers and the products bought from each — GET /api/products?supplierList=true
+      if (req.query.supplierList === 'true') {
+        const idx = await getSupplierIndex(purchaseOrders);
+        return res.status(200).json({ success: true, suppliers: idx.list });
+      }
+
       // ── PAGINATED product list ─────────────────────────────────
       const mongoFilter = {};
       if (category && category !== '') mongoFilter.category = category;
@@ -2435,17 +2762,13 @@ export default async function handler(req, res) {
         const keys = String(ageGroup).split(',').map(k => k.trim()).filter(k => AGE_KEYS.includes(k));
         if (keys.length) mongoFilter.ageGroups = { $in: keys };
       }
+      let rankOrder = null, searchInfo = null;
       if (search && search.trim() !== '') {
-        // Escape regex characters (so "(" or "+" can't break the query) and let any run of spaces match
-        // any whitespace, so "carrom striker" still finds "Carrom  Striker - 1".
-        const q = search.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
-        mongoFilter.$or = [
-          { name:        { $regex: q, $options: 'i' } },
-          { description: { $regex: q, $options: 'i' } },
-          { category:    { $regex: q, $options: 'i' } },
-          { subcategory: { $regex: q, $options: 'i' } },
-          { altNames:    { $regex: q, $options: 'i' } },   // former supplier names after a rename
-        ];
+        // Smart search: any related word, any word order, small spelling mistakes, Hindi/Hinglish, ages. Supplier names count for the admin only.
+        const sr = await smartProductSearch(collection, purchaseOrders, search, { admin: adminView === 'true' });
+        rankOrder = new Map(sr.ids.map((id, i) => [id, i]));
+        searchInfo = { terms: sr.expanded, usedAI: sr.usedAI, ageGroups: sr.ageGroups };
+        mongoFilter._id = { $in: sr.ids.filter(id => ObjectId.isValid(id)).map(id => new ObjectId(id)) };
       }
 
       const total = await collection.countDocuments(mongoFilter);
@@ -2462,6 +2785,7 @@ export default async function handler(req, res) {
           .find(mongoFilter)
           .sort({ createdAt: -1 })
           .toArray();
+        if (rankOrder) products.sort((a, b) => (rankOrder.get(String(a._id)) ?? 1e9) - (rankOrder.get(String(b._id)) ?? 1e9));   // best match first
         pageSize = products.length;
       } else {
         pageNum  = Math.max(1, parseInt(page || '1', 10));
@@ -2490,6 +2814,7 @@ export default async function handler(req, res) {
 
       return res.status(200).json({
         products: result,
+        searchInfo,
         page: pageNum,
         limit: pageSize,
         total,
