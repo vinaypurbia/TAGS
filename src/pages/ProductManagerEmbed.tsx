@@ -22,7 +22,8 @@ interface Product {
   image?: string;
   stock?: any;   // stock/inventory info attached by the products API (when available)
   aiOrganizedAt?: string;                                         // when "Organise with AI" last reviewed this product
-  aiOrganizedTasks?: { category?: boolean; age?: boolean; name?: boolean };       // what it checked (categories and/or age group)
+  aiOrganizedTasks?: { category?: boolean; age?: boolean; name?: boolean; keywords?: boolean };
+  searchKeywords?: string[];                                       // AI search words (Hindi/Hinglish, synonyms) so customers find it from any related keyword       // what it checked (categories and/or age group)
 }
 
 interface EditState {
@@ -1989,12 +1990,13 @@ function SupplierImagesModal({ products, onClose, onApplied }: {
 // fits it proposes a NEW category, which is created only if you approve it. Nothing is saved until you review and press Save.
 function AiOrganizeModal({ products, categories, onClose, onApplied }: {
   products: Product[]; categories: any[]; onClose: () => void;
-  onApplied: (updates: { id: string; category?: string; subcategory?: string; ageGroups?: string[]; name?: string }[], categoriesChanged: boolean, reviewed?: { groups: { ids: string[]; tasks: { category: boolean; age: boolean; name: boolean } }[] }) => void;
+  onApplied: (updates: { id: string; category?: string; subcategory?: string; ageGroups?: string[]; name?: string; keywords?: string[] }[], categoriesChanged: boolean, reviewed?: { groups: { ids: string[]; tasks: { category: boolean; age: boolean; name: boolean; keywords: boolean } }[] }) => void;
 }) {
   type NewCat = { category: string; subcategory: string; categoryIsNew: boolean };
-  type Row = { category?: string; subcategory?: string; newCategory?: NewCat | null; ageGroups?: string[]; suggestedName?: string; nameSource?: string };
+  type Row = { category?: string; subcategory?: string; newCategory?: NewCat | null; ageGroups?: string[]; suggestedName?: string; nameSource?: string; keywords?: string[] };
   const [doCategory, setDoCategory] = useState(true);
   const [doAge, setDoAge] = useState(true);
+  const [doKeywords, setDoKeywords] = useState(false);   // AI search words: Hindi/Hinglish names, synonyms, themes
   const [doName, setDoName] = useState(false);   // AI reads the picture + packaging and suggests a clearer product name
   const [onlyTodo, setOnlyTodo] = useState(false);
   const [skipChecked, setSkipChecked] = useState(true);   // skip products this tool already reviewed on an earlier run
@@ -2006,21 +2008,22 @@ function AiOrganizeModal({ products, categories, onClose, onApplied }: {
   const [progress, setProgress] = useState({ done: 0, total: 0 });
   const [saveInfo, setSaveInfo] = useState({ ok: 0, failed: 0, created: [] as string[], checked: 0, reviewed: 0 });
   const stopRef = useRef(false);
-  const ranRef = useRef<Record<string, { category: boolean; age: boolean; name: boolean }>>({});   // which checks were actually run on each product
+  const ranRef = useRef<Record<string, { category: boolean; age: boolean; name: boolean; keywords: boolean }>>({});   // which checks were actually run on each product
 
   const mains = categories.filter((c: any) => !c.parentId);
   const subsOf = (name: string) => { const m = mains.find((c: any) => c.name === name); return m ? categories.filter((c: any) => c.parentId === String(m._id)) : []; };
 
   // Each product only gets the checks it has NOT had yet. A product noted for categories + age groups but never for names is
   // skipped for the first two and only checked for the name (so ticking a new option never restarts the whole catalogue).
-  const taskDone = (p: Product, t: 'category' | 'age' | 'name') => !!p.aiOrganizedAt && !!p.aiOrganizedTasks?.[t];
+  const taskDone = (p: Product, t: 'category' | 'age' | 'name' | 'keywords') => !!p.aiOrganizedAt && !!p.aiOrganizedTasks?.[t];
   const missingFor = (p: Product) => ({
     category: doCategory && !(skipChecked && taskDone(p, 'category')),
     age: doAge && !(skipChecked && taskDone(p, 'age')),
     name: doName && !!getImg(p) && !(skipChecked && taskDone(p, 'name')),   // a name can only be read from a picture
+    keywords: doKeywords && !(skipChecked && taskDone(p, 'keywords')),
   });
-  const needsCheck = (p: Product) => { const m = missingFor(p); return m.category || m.age || m.name; };
-  const baseList = products.filter(p => p.name?.trim() && (!(doName && !doCategory && !doAge) || !!getImg(p)) && (!onlyTodo || (doAge && !(p.ageGroups?.length)) || (doCategory && !(p.category || '').trim())));
+  const needsCheck = (p: Product) => { const m = missingFor(p); return m.category || m.age || m.name || m.keywords; };
+  const baseList = products.filter(p => p.name?.trim() && (!(doName && !doCategory && !doAge && !doKeywords) || !!getImg(p)) && (!onlyTodo || (doAge && !(p.ageGroups?.length)) || (doCategory && !(p.category || '').trim())));
   const list = skipChecked ? baseList.filter(needsCheck) : baseList;
   const checkedEarlier = baseList.length - baseList.filter(needsCheck).length;                     // fully done for everything ticked
   const partialCount = list.filter(p => (doCategory && taskDone(p, 'category')) || (doAge && taskDone(p, 'age')) || (doName && taskDone(p, 'name'))).length;
@@ -2035,9 +2038,10 @@ function AiOrganizeModal({ products, categories, onClose, onApplied }: {
     const newCat = doCategory && r.newCategory ? r.newCategory : null;
     const ageChange = doAge && !!r.ageGroups && r.ageGroups.length > 0 && !sameAges(r.ageGroups, p.ageGroups);
     const nameChange = doName && !!r.suggestedName?.trim() && r.suggestedName.trim().toLowerCase() !== (p.name || '').trim().toLowerCase();
-    return { catChange, newCat, ageChange, nameChange };
+    const kwChange = doKeywords && !!r.keywords?.length && [...r.keywords].sort().join('|') !== [...(p.searchKeywords || [])].sort().join('|');
+    return { catChange, newCat, ageChange, nameChange, kwChange };
   };
-  const reviewList = list.filter(p => { const c = changesFor(p); return c && (c.catChange || c.newCat || c.ageChange || c.nameChange); });
+  const reviewList = list.filter(p => { const c = changesFor(p); return c && (c.catChange || c.newCat || c.ageChange || c.nameChange || c.kwChange); });
   const checkedOk = list.filter(p => results[p._id] && !reviewList.includes(p)).length;
   const notChecked = list.filter(p => results[p._id] === undefined).length;
   const newPairs = Array.from(new Map(reviewList.map(p => changesFor(p)!.newCat).filter((n): n is NewCat => !!n).map(n => [newKey(n), n])).values());
@@ -2047,8 +2051,8 @@ function AiOrganizeModal({ products, categories, onClose, onApplied }: {
     stopRef.current = false; setPhase('running');
     const todo = list.filter(p => results[p._id] === undefined);
     // Products that still need the same checks are batched together
-    const groups = new Map<string, { tasks: { category: boolean; age: boolean; name: boolean }; items: Product[] }>();
-    todo.forEach(p => { const t = missingFor(p); const key = `${+t.category}${+t.age}${+t.name}`; if (!groups.has(key)) groups.set(key, { tasks: t, items: [] }); groups.get(key)!.items.push(p); });
+    const groups = new Map<string, { tasks: { category: boolean; age: boolean; name: boolean; keywords: boolean }; items: Product[] }>();
+    todo.forEach(p => { const t = missingFor(p); const key = `${+t.category}${+t.age}${+t.name}${+t.keywords}`; if (!groups.has(key)) groups.set(key, { tasks: t, items: [] }); groups.get(key)!.items.push(p); });
     setProgress({ done: 0, total: todo.length });
     const acc = { ...results }; const errs: Record<string, string> = {}; let done = 0;
     for (const g of Array.from(groups.values())) {
@@ -2083,7 +2087,8 @@ function AiOrganizeModal({ products, categories, onClose, onApplied }: {
       const catChange = doCategory && !r.newCategory && !!r.category && (r.category !== (p.category || '') || (!!r.subcategory && r.subcategory !== (p.subcategory || '')));
       const ageChange = doAge && !!r.ageGroups && r.ageGroups.length > 0 && !sameAges(r.ageGroups, p.ageGroups);
       const nameChange = doName && !!r.suggestedName?.trim() && r.suggestedName.trim().toLowerCase() !== (p.name || '').trim().toLowerCase();
-      if (catChange || (doCategory && r.newCategory) || ageChange || nameChange) ids.add(p._id);
+      const kwChange = doKeywords && !!r.keywords?.length && [...r.keywords].sort().join('|') !== [...(p.searchKeywords || [])].sort().join('|');
+      if (catChange || (doCategory && r.newCategory) || ageChange || nameChange || kwChange) ids.add(p._id);
     });
     setPicked(ids);
     setPhase('review');
@@ -2099,7 +2104,8 @@ function AiOrganizeModal({ products, categories, onClose, onApplied }: {
       else if (c.newCat && approvedNew[newKey(c.newCat)]) { u.category = c.newCat.category; u.subcategory = c.newCat.subcategory; u.ensure = true; }
       if (c.ageChange) u.ageGroups = r.ageGroups;
       if (c.nameChange) { u.name = r.suggestedName!.trim(); u.oldName = p.name; }
-      if (u.category !== undefined || u.ageGroups !== undefined || u.name !== undefined) updates.push(u);
+      if (c.kwChange) u.keywords = r.keywords;
+      if (u.category !== undefined || u.ageGroups !== undefined || u.name !== undefined || u.keywords !== undefined) updates.push(u);
     });
     let ok = 0, failed = 0; const created: string[] = []; const failedIds = new Set<string>();
     for (let i = 0; i < updates.length; i += 80) {
@@ -2113,14 +2119,14 @@ function AiOrganizeModal({ products, categories, onClose, onApplied }: {
       setSaveInfo({ ok, failed, created, checked: 0, reviewed: 0 });
     }
     // Put a "checked by AI" note on every reviewed product (changed, left as it is, or already correct), for exactly the checks that were run on it
-    const byKey = new Map<string, { ids: string[]; tasks: { category: boolean; age: boolean; name: boolean } }>();
+    const byKey = new Map<string, { ids: string[]; tasks: { category: boolean; age: boolean; name: boolean; keywords: boolean } }>();
     list.filter(p => results[p._id] && !failedIds.has(p._id)).forEach(p => {
-      const t = ranRef.current[p._id] || { category: doCategory, age: doAge, name: doName };
-      const key = `${+t.category}${+t.age}${+t.name}`;
+      const t = ranRef.current[p._id] || { category: doCategory, age: doAge, name: doName, keywords: doKeywords };
+      const key = `${+t.category}${+t.age}${+t.name}${+t.keywords}`;
       if (!byKey.has(key)) byKey.set(key, { ids: [], tasks: t });
       byKey.get(key)!.ids.push(p._id);
     });
-    let checked = 0, reviewedTotal = 0; const notedGroups: { ids: string[]; tasks: { category: boolean; age: boolean; name: boolean } }[] = [];
+    let checked = 0, reviewedTotal = 0; const notedGroups: { ids: string[]; tasks: { category: boolean; age: boolean; name: boolean; keywords: boolean } }[] = [];
     for (const g of Array.from(byKey.values())) {
       reviewedTotal += g.ids.length;
       const okIds: string[] = [];
@@ -2134,7 +2140,7 @@ function AiOrganizeModal({ products, categories, onClose, onApplied }: {
       }
       if (okIds.length) notedGroups.push({ ids: okIds, tasks: g.tasks });
     }
-    onApplied(updates.map(u => ({ id: u.id, category: u.category, subcategory: u.subcategory, ageGroups: u.ageGroups, name: u.name })), created.length > 0, { groups: notedGroups });
+    onApplied(updates.map(u => ({ id: u.id, category: u.category, subcategory: u.subcategory, ageGroups: u.ageGroups, name: u.name, keywords: u.keywords })), created.length > 0, { groups: notedGroups });
     setSaveInfo({ ok, failed, created, checked, reviewed: reviewedTotal });
     setPhase('done');
   };
@@ -2168,6 +2174,7 @@ function AiOrganizeModal({ products, categories, onClose, onApplied }: {
                 <label className="flex items-start gap-2 text-xs text-gray-700 cursor-pointer"><input type="checkbox" checked={doCategory} onChange={e => setDoCategory(e.target.checked)} className="mt-0.5 accent-[#FA5600]" /><span><b>Fix categories &amp; sub-categories</b> — move products that are in the wrong place; suggest a new category when none of yours fits</span></label>
                 <label className="flex items-start gap-2 text-xs text-gray-700 cursor-pointer"><input type="checkbox" checked={doAge} onChange={e => setDoAge(e.target.checked)} className="mt-0.5 accent-[#FA5600]" /><span><b>Assign age groups</b> — 0–2, 3–5, 6–8, 9–12, 13+ (used by the customers' age filter)</span></label>
                 <label className="flex items-start gap-2 text-xs text-gray-700 cursor-pointer"><input type="checkbox" checked={doName} onChange={e => setDoName(e.target.checked)} className="mt-0.5 accent-[#FA5600]" /><span><b>Suggest a clearer name from the picture &amp; packaging</b> — AI reads the text printed on the box and suggests the name the pack uses, so customers' searches find it. Only products with a picture. The old supplier name is kept as a hidden search word.</span></label>
+                <label className="flex items-start gap-2 text-xs text-gray-700 cursor-pointer"><input type="checkbox" checked={doKeywords} onChange={e => setDoKeywords(e.target.checked)} className="mt-0.5 accent-[#FA5600]" /><span><b>Add search keywords</b> — AI writes the words customers may type for each product: synonyms, Hindi/Hinglish words (gaadi, pichkari, gudiya…), themes. Makes the shop search find products by any related word.</span></label>
                 <label className="flex items-start gap-2 text-xs text-gray-700 cursor-pointer"><input type="checkbox" checked={skipChecked} onChange={e => setSkipChecked(e.target.checked)} className="mt-0.5 accent-[#FA5600]" /><span><b>Skip products already checked on an earlier run</b> — each product you save here gets a note, so every run carries on with the next unchecked ones{checkedEarlier > 0 ? ` (${checkedEarlier} in this list)` : ''}</span></label>
                 <label className="flex items-start gap-2 text-xs text-gray-600 cursor-pointer"><input type="checkbox" checked={onlyTodo} onChange={e => setOnlyTodo(e.target.checked)} className="mt-0.5 accent-[#FA5600]" /><span>Only products that have no age group yet{doCategory ? ' or no category' : ''}</span></label>
               </div>
@@ -2225,6 +2232,14 @@ function AiOrganizeModal({ products, categories, onClose, onApplied }: {
                     {getImg(p) && <img src={getImg(p) || undefined} alt="" className="w-14 h-14 rounded-lg object-cover border border-gray-100 shrink-0" />}
                     <div className="flex-1 min-w-0 space-y-1.5">
                       <p className="text-xs font-black text-gray-800 truncate">{p.name}</p>
+                      {doKeywords && c.kwChange && (
+                        <div className="text-[11px]">
+                          <p className="text-gray-400"><span className="font-black uppercase">Search words now:</span> {(p.searchKeywords || []).join(', ') || '— none —'}</p>
+                          <input value={(r.keywords || []).join(', ')} onChange={e => setRow(p._id, { keywords: e.target.value.split(',').map(x => x.trim()).filter(Boolean) })}
+                            className="w-full mt-0.5 border-2 border-gray-200 rounded-lg px-2 py-1 text-xs font-bold text-gray-800 focus:border-[#FA5600] outline-none" />
+                          <p className="text-[10px] text-gray-400 mt-0.5">Separated by commas — edit or delete any that don't fit</p>
+                        </div>
+                      )}
                       {doName && c.nameChange && (
                         <div className="text-[11px]">
                           <p className="text-gray-400"><span className="font-black uppercase">Name now:</span> {p.name}</p>
@@ -2487,6 +2502,22 @@ export function ProductManagerEmbed() {
 
   // Filters
   const [search, setSearch] = useState('');
+  // Smart search (the same engine the shop uses, plus supplier names): any related word, any word order, spelling mistakes, Hindi/Hinglish, ages
+  const [smart, setSmart] = useState<{ q: string; ids: string[]; terms: string[]; usedAI: boolean } | null>(null);
+  useEffect(() => {
+    const q = search.trim();
+    if (q.length < 2) { setSmart(null); return; }
+    let cancel = false;
+    const t = setTimeout(() => {
+      fetch(`/api/products?smartSearch=true&adminView=true&q=${encodeURIComponent(q)}`).then(r => r.json())
+        .then(d => { if (!cancel && Array.isArray(d.ids)) setSmart({ q, ids: d.ids, terms: d.terms || [], usedAI: !!d.usedAI }); }).catch(() => {});
+    }, 300);
+    return () => { cancel = true; clearTimeout(t); };
+  }, [search]);
+  // Suppliers and the products bought from each (built from the purchase orders)
+  const [suppliers, setSuppliers] = useState<{ name: string; productIds: string[] }[]>([]);
+  const [filterSupplier, setFilterSupplier] = useState('');
+  useEffect(() => { fetch('/api/products?supplierList=true&adminView=true').then(r => r.json()).then(d => setSuppliers(Array.isArray(d.suppliers) ? d.suppliers : [])).catch(() => {}); }, []);
   const [filterCategory, setFilterCategory] = useState('');
   const [filterImage, setFilterImage] = useState<'all' | 'has' | 'none'>('all');
   const [filterQuality, setFilterQuality] = useState<'all' | Quality | 'unchecked'>('all');
@@ -2570,11 +2601,18 @@ export function ProductManagerEmbed() {
   allProducts.forEach(p => { const u = getImg(p); if (!u) { qualityCounts.none++; return; } const q = qualityOf(getKnownSize(u)); if (q) qualityCounts[q]++; else qualityCounts.unchecked++; });
 
   // ── Filter logic ─────────────────────────────────────────────────────────
-  const filtered = allProducts.filter(p => {
+  const smartActive = !!smart && smart.q === search.trim() && search.trim().length >= 2;
+  const smartRank = smartActive ? new Map(smart!.ids.map((id, i) => [id, i])) : null;
+  const supplierIds = filterSupplier ? new Set(suppliers.find(x => x.name === filterSupplier)?.productIds || []) : null;
+  const filteredBase = allProducts.filter(p => {
     if (search.trim()) {
-      const q = search.toLowerCase();
-      if (!p.name?.toLowerCase().includes(q) && !p.category?.toLowerCase().includes(q) && !p.subcategory?.toLowerCase().includes(q) && !((p as any).altNames || []).some((a: string) => String(a).toLowerCase().includes(q))) return false;   // altNames = former supplier names
+      if (smartRank) { if (!smartRank.has(p._id)) return false; }
+      else {   // until the smart results arrive, plain word matching keeps the list responsive
+        const q = search.toLowerCase();
+        if (!p.name?.toLowerCase().includes(q) && !p.category?.toLowerCase().includes(q) && !p.subcategory?.toLowerCase().includes(q) && !((p as any).altNames || []).some((a: string) => String(a).toLowerCase().includes(q))) return false;
+      }
     }
+    if (supplierIds && !supplierIds.has(p._id)) return false;
     if (filterCategory && p.category !== filterCategory) return false;
     if (filterImage === 'has' && !getImg(p)) return false;
     if (filterImage === 'none' && getImg(p)) return false;
@@ -2597,6 +2635,7 @@ export function ProductManagerEmbed() {
     if (priceMax && price > Number(priceMax)) return false;
     return true;
   });
+  const filtered = smartRank ? [...filteredBase].sort((a, b) => (smartRank.get(a._id) ?? 1e9) - (smartRank.get(b._id) ?? 1e9)) : filteredBase;   // best match first
 
   // ── Group by category ─────────────────────────────────────────────────────
   const grouped: Record<string, Product[]> = {};
@@ -2638,6 +2677,7 @@ export function ProductManagerEmbed() {
     filterCatSet !== 'all',
     filterAge !== 'all',
     filterAi !== 'all',
+    filterSupplier !== '',
   ].filter(Boolean).length;
 
   const resetFilters = () => {
@@ -2651,6 +2691,7 @@ export function ProductManagerEmbed() {
     setFilterCatSet('all');
     setFilterAge('all');
     setFilterAi('all');
+    setFilterSupplier('');
   };
 
   // ── Render ─────────────────────────────────────────────────────────────────
@@ -2668,9 +2709,10 @@ export function ProductManagerEmbed() {
               type="text"
               value={search}
               onChange={e => setSearch(e.target.value)}
-              placeholder="Search products..."
+              placeholder="Search by name, any related word, Hindi word, or supplier..."
               className="w-full pl-9 pr-9 py-2.5 border-2 border-gray-200 rounded-xl text-sm font-bold focus:border-[#FA5600] outline-none transition"
             />
+            {smartActive && smart!.terms.length > 0 && <p className="absolute left-1 top-full mt-0.5 text-[10px] text-gray-400 font-bold whitespace-nowrap">AI also looked for: {smart!.terms.join(', ')}</p>}
             {search && (
               <button
                 onClick={() => setSearch('')}
@@ -2765,14 +2807,14 @@ export function ProductManagerEmbed() {
             onClose={() => setShowAiOrg(false)}
             onApplied={(updates, categoriesChanged, reviewed) => {
               const m = new Map(updates.map(u => [u.id, u]));
-              const notedTasks = new Map<string, { category: boolean; age: boolean; name: boolean }>();
+              const notedTasks = new Map<string, { category: boolean; age: boolean; name: boolean; keywords: boolean }>();
               (reviewed?.groups || []).forEach(g => g.ids.forEach(id => notedTasks.set(id, g.tasks)));
               setAllProducts(prev => prev.map(p => {
                 const u = m.get(p._id);
                 let np: Product = p;
-                if (u) np = { ...np, ...(u.category !== undefined ? { category: u.category, subcategory: u.subcategory || '' } : {}), ...(u.ageGroups !== undefined ? { ageGroups: u.ageGroups } : {}), ...(u.name ? { name: u.name } : {}) };
+                if (u) np = { ...np, ...(u.category !== undefined ? { category: u.category, subcategory: u.subcategory || '' } : {}), ...(u.ageGroups !== undefined ? { ageGroups: u.ageGroups } : {}), ...(u.name ? { name: u.name } : {}), ...(u.keywords ? { searchKeywords: u.keywords } : {}) };
                 const nt = notedTasks.get(p._id);
-                if (nt) np = { ...np, aiOrganizedAt: new Date().toISOString(), aiOrganizedTasks: { ...(np.aiOrganizedTasks || {}), ...(nt.category ? { category: true } : {}), ...(nt.age ? { age: true } : {}), ...(nt.name ? { name: true } : {}) } };
+                if (nt) np = { ...np, aiOrganizedAt: new Date().toISOString(), aiOrganizedTasks: { ...(np.aiOrganizedTasks || {}), ...(nt.category ? { category: true } : {}), ...(nt.age ? { age: true } : {}), ...(nt.name ? { name: true } : {}), ...(nt.keywords ? { keywords: true } : {}) } };
                 return np;
               }));
               if (categoriesChanged) fetch('/api/categories').then(r => r.json()).then(c => setCategories(Array.isArray(c) ? c : [])).catch(() => {});
@@ -2877,6 +2919,17 @@ export function ProductManagerEmbed() {
                   {AGE_GROUPS.map(a => <FilterPill key={a.key} label={a.label} active={filterAge === a.key} onClick={() => setFilterAge(a.key)} />)}
                   <FilterPill label="No age set" active={filterAge === 'none'} onClick={() => setFilterAge('none')} />
                 </div>
+              </div>
+
+              {/* Supplier (products bought from them, from the purchase orders) */}
+              <div>
+                <p className="text-[10px] font-black uppercase tracking-widest text-gray-400 mb-2">Supplier</p>
+                <select value={filterSupplier} onChange={e => setFilterSupplier(e.target.value)}
+                  className="w-full border-2 border-gray-200 rounded-xl px-3 py-2 text-xs font-bold focus:border-[#FA5600] outline-none bg-white">
+                  <option value="">All suppliers</option>
+                  {suppliers.map(sp => <option key={sp.name} value={sp.name}>{sp.name} ({sp.productIds.length} products)</option>)}
+                </select>
+                <p className="text-[10px] text-gray-400 mt-1">Based on your purchase orders. You can also type a supplier's name in the search box.</p>
               </div>
 
               {/* Organise with AI progress */}
